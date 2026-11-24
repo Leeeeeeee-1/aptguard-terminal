@@ -197,6 +197,8 @@ class Config(object):
         for key in self.IOC_KEYS:
             items = []
             for item in list(raw.get(key) or []):
+                if len(items) >= remaining:
+                    break
                 d = self._normalize_ioc(item)
                 if not d:
                     continue
@@ -248,7 +250,7 @@ class Config(object):
     def _ioc_meta_index(self):
         """value -> meta 的O(1)索引, 按mtime+demo版本失效。"""
         demo = self.demo_iocs or {}
-        demo_sig = tuple(len(demo.get(k) or []) for k in self.IOC_KEYS)
+        demo_sig = hash(repr(demo))
         stamp = self.iocs_stamp()
         if self._ioc_meta_cache[0] == (stamp, demo_sig):
             return self._ioc_meta_cache[1]

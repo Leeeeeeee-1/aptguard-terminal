@@ -2,6 +2,7 @@
 """Web 服务: Flask API + 静态界面"""
 import json
 import os
+import secrets
 import threading
 import time
 
@@ -271,6 +272,8 @@ def create_app(state):
     @app.route("/api/capture/start", methods=["POST"])
     def api_capture_start():
         body = request.get_json(silent=True) or {}
+        if not isinstance(body, dict):
+            return _json({"ok": False, "msg": "请求格式错误"}, 400)
         ok, msg = state.engine.start(body.get("iface"), body.get("bpf"))
         return _json({"ok": ok, "msg": msg})
 
@@ -288,7 +291,8 @@ def create_app(state):
         CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
         # 客户端文件名不可信: 去除路径分隔符/特殊字符, 防止目录穿越
         safe = secure_filename(fh.filename or "") or "capture.pcap"
-        path = CAPTURES_DIR / ("upload_%s_%s" % (int(time.time()), safe))
+        path = CAPTURES_DIR / ("upload_%s_%s_%s" % (
+            int(time.time()), secrets.token_hex(4), safe))
         # 流式写入并限制实际大小(content_length可缺失/伪造)
         total = 0
         try:
@@ -309,16 +313,25 @@ def create_app(state):
             except Exception:
                 pass
             return _json({"ok": False, "msg": "上传失败: %s" % e}, 500)
-        # 只保留最近20个上传pcap, 防重复导入占满磁盘
+        # 上传目录配额: 最多20个且总大小≤2GB, 防重复导入占满磁盘
         try:
             ups = sorted(CAPTURES_DIR.glob("upload_*"),
                          key=lambda p: p.stat().st_mtime, reverse=True)
+            total_size = sum(p.stat().st_size for p in ups)
             for old in ups[20:]:
+                total_size -= old.stat().st_size
+                old.unlink()
+            for old in reversed(ups[:20]):
+                if total_size <= 2 * 1024 * 1024 * 1024:
+                    break
+                if old == path:
+                    continue
+                total_size -= old.stat().st_size
                 old.unlink()
         except Exception:
             pass
         ok, msg = state.engine.import_pcap(str(path))
-        return _json({"ok": ok, "msg": msg, "path": str(path)})
+        return _json({"ok": ok, "msg": msg, "path": path.name})
 
     # ------------------------------------------------ 拓扑
     @app.route("/api/topology")
