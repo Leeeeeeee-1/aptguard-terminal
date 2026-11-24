@@ -11,6 +11,10 @@ if %errorlevel% neq 0 (
     echo [i] 正在请求管理员权限, 请在弹窗中点击"是"...
     set "APTGUARD_SELF=%~f0"
     powershell -NoProfile -Command "Start-Process -FilePath $env:APTGUARD_SELF -Verb RunAs" >nul 2>nul
+    if errorlevel 1 (
+        echo [!] 提权失败或UAC被取消, 请重试
+        pause
+    )
     exit /b
 )
 

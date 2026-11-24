@@ -33,6 +33,7 @@ Source: "dist\release\config.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "dist\release\iocs.json"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "dist\release\APTGuard-Incident.bat"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\release\诊断启动.bat"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExeName}"

@@ -65,6 +65,7 @@ copy /Y .packaged\config.json dist\release\config.json >nul
 copy /Y .packaged\iocs.json dist\release\iocs.json >nul
 copy /Y README.md dist\release\ >nul
 copy /Y incident-packaged.bat dist\release\APTGuard-Incident.bat >nul
+copy /Y Õï¶ÏÆô¶¯.bat dist\release\ >nul
 mkdir dist\release\captures 2>nul
 mkdir dist\release\data 2>nul
 powershell -NoProfile -Command "Compress-Archive -Path 'dist\release\*' -DestinationPath 'dist\APTGuard-green-win.zip' -Force"

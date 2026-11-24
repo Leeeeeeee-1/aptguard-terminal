@@ -252,6 +252,7 @@ python -m unittest discover -s tests -v
 | Security 日志为空 | 非管理员运行，或审计策略未开启（`secpol.msc` → 审核登录事件） |
 | 进程归属为空 | 进程归属来自 netstat 采样，实时抓包时每10秒关联一次；pcap 离线导入无此数据 |
 | pip 安装超时(Win7) | 使用清华镜像；若证书过期请先修复系统时间/根证书，不要用 --trusted-host 关闭校验；或离线 wheel 安装 |
+| 右键/双击脚本闪退 | 先运行 `诊断启动.bat`，把桌面 `APTGuard-诊断.log` 发出来；常见原因是 Python 未安装/未加 PATH、UAC 取消或杀毒拦截 |
 | 杀毒软件告警 | 工具调用 reg/wevtutil/netsh 属取证常规操作，加入信任目录即可 |
 
 ## 八、说明
