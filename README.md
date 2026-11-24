@@ -242,7 +242,8 @@ build.bat
 ::       dist\APTGuard\             (未压缩目录, 可直接分发)
 ```
 
-- 打包配置 `APTGuard.spec`：`onedir` 模式（启动快，无需每次解压），内置 `web/`（含 ECharts）、`config.json`、`iocs.json`；排除 numpy/pandas 等无用重依赖，未启用 UPX（避免杀软误报）。
+- 打包配置 `APTGuard.spec`：**onefile 单文件 exe**（复用 zcode/PTA 项目成熟模式：`EXE(..., a.binaries, a.zipfiles, a.datas, [], onefile=True)`），内置 `web/`（含 ECharts）、`config.json`、`iocs.json`；`hiddenimports` 按静态 import 闭包逐模块显式列出（含 scapy.layers.* 动态加载与函数级惰性导入），避免"源码绿/exe 假绿"；排除 numpy/pandas 等无用重依赖，未启用 UPX（避免杀软误报）。
+- 产物：`dist\APTGuard.exe`（单文件）+ `dist\APTGuard-green-win.zip`（绿色版，含可改的 config/iocs）。
 - 冻结后路径已适配：配置/IOC/抓包/审计落在 **exe 同目录**（可写），前端资源在包内只读区——见 `aptguard/config.py` 的 `sys.frozen` 分支。
 - 前置条件：**实时抓包需目标机装 Npcap**；离线 pcap 分析与系统取证不需要。
 - 如需 `setup.exe` 安装包：安装 Inno Setup 后编译 `installer.iss`（输出到 `dist/APTGuard-setup-1.1.0.exe`）；普通应急取证推荐绿色版 zip，用完即删、不留安装痕迹。

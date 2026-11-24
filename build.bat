@@ -29,25 +29,34 @@ echo [2/4] 清理旧构建...
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 
-echo [3/4] PyInstaller 打包(onedir)...
+echo [3/4] PyInstaller 打包(onefile 单文件 exe)...
 pyinstaller --noconfirm --clean APTGuard.spec
 if errorlevel 1 (
   echo [!] 打包失败
   pause
   exit /b 1
 )
+if not exist dist\APTGuard.exe (
+  echo [!] 未找到 dist\APTGuard.exe, 打包异常
+  pause
+  exit /b 1
+)
 
-echo [4/4] 整理运行目录与 zip...
-mkdir dist\APTGuard\captures 2>nul
-mkdir dist\APTGuard\data 2>nul
-rem 清理示例/运行时产物, 不打包进绿色版
-del /q dist\APTGuard\captures\*.pcap 2>nul
-del /q dist\APTGuard\data\*.json 2>nul
-powershell -NoProfile -Command "Compress-Archive -Path 'dist\APTGuard\*' -DestinationPath 'dist\APTGuard-green-win.zip' -Force"
+echo [4/4] 整理分发包...
+rem onefile: exe 自带运行时, 配置/IOC 已内嵌; 现场可改的配置文件随包附带
+mkdir dist\release 2>nul
+copy /Y dist\APTGuard.exe dist\release\ >nul
+copy /Y config.json dist\release\ >nul
+copy /Y iocs.json dist\release\ >nul
+copy /Y README.md dist\release\ >nul
+mkdir dist\release\captures 2>nul
+mkdir dist\release\data 2>nul
+powershell -NoProfile -Command "Compress-Archive -Path 'dist\release\*' -DestinationPath 'dist\APTGuard-green-win.zip' -Force"
 if errorlevel 1 (
-  echo [!] zip 生成失败, 但 dist\APTGuard 目录已可用
+  echo [!] zip 生成失败, 但 dist\APTGuard.exe 已可用
 ) else (
-  echo [OK] 绿色版已生成: dist\APTGuard-green-win.zip
+  echo [OK] 单文件 exe: dist\APTGuard.exe
+  echo [OK] 绿色版 zip: dist\APTGuard-green-win.zip
 )
 
 echo.
