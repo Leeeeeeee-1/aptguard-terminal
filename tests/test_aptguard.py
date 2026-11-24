@@ -452,6 +452,23 @@ class TestIntelAndCorrelation(unittest.TestCase):
         self.assertTrue(all(h["score"] >= family_db.FAMILY_MIN_SCORE for h in hits["scoretest"]))
         self.assertTrue(all(h.get("evidence") for h in hits["scoretest"]))
 
+    def test_builtin_enrich_offline_and_fast(self):
+        from aptguard import ir_intel
+        # 纯内存查表, 不联网: 命中家族/标签/置信度
+        m = ir_intel.lookup("domain", "pool.minexmr.com")
+        self.assertEqual(m["family"], "miner")
+        self.assertIn("miner", m["tags"])
+        self.assertEqual(m["source"], "builtin")
+        self.assertIsNone(ir_intel.lookup("domain", "www.microsoft.com"))
+        # TLD加成(低置信, 不单独判恶意)
+        t = ir_intel.lookup("domain", "random.xyz")
+        self.assertEqual(t["confidence"], 30)
+        # 告警富化只加成不覆盖
+        f = {"id": "e", "intel": {"domains": ["cdn.ads-delivery.top"]}}
+        ir_intel.enrich_finding(f)
+        self.assertEqual(f["intel"]["builtin_family"], "cobaltstrike")
+        self.assertIn("c2", f["tags"])
+
     def test_correlation_builds_chains(self):
         from aptguard import correlation
         from aptguard.threat import finding

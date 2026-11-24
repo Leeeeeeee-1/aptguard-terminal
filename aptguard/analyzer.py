@@ -282,6 +282,12 @@ def analyze(table, dns, config, iocs):
 
     # ------------------------------------------------ DNS 异常(隧道/DGA)
     findings.extend(dns_findings(dns, config, whitelist))
+
+    # 内置情报内联富化(纯内存 O(1) 查表, 不联网/不读盘; 研判期一次遍历)
+    if config.get("intel.builtin_enrich", True):
+        from .ir_intel import enrich_finding
+        for f in findings:
+            enrich_finding(f)
     return findings
 
 

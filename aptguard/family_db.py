@@ -249,9 +249,15 @@ def match_families(findings, config=None):
                         meta_families[fam_id] = max(meta_families.get(fam_id, 0), conf)
             except Exception:
                 pass
+        # 内置情报包标记的家族(轻量加成)
+        builtin_fam = str(intel.get("builtin_family") or "").lower()
+        builtin_conf = int(intel.get("builtin_confidence") or 0)
         scored = []
         for fam in FAMILY_DB:
             score, ev = 0, []
+            if builtin_fam == fam["id"] and builtin_conf >= 60:
+                score += min(40, builtin_conf)
+                ev.append("内置情报 %s" % fam["id"])
             # 1) IOC情报直接标注家族(最高置信, 按confidence加权)
             if fam["id"] in meta_families:
                 score = max(score, min(50, meta_families[fam["id"]]))

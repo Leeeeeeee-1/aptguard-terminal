@@ -55,6 +55,7 @@ DEFAULT_CONFIG = {
     ],
     "beacon_port_blacklist": [53, 123, 137, 138, 1900, 5353, 5355],
     "intel": {
+        "builtin_enrich": True,   # 内置轻量情报包内联富化(纯内存O(1), 应急默认开)
         "online_lookup": False,   # 默认关闭: 不向第三方外发任何IOC
         "provider": "vt",         # vt / otx
         "api_key": "",            # 用户自备, 仅本地保存

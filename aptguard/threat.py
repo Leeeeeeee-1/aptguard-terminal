@@ -451,6 +451,11 @@ def analyze_system(system, iocs, config):
                             intel={"hashes": [h]}))
                 break
 
+    # 内置情报内联富化(纯内存查表, 与网络侧同一套; 研判期一次遍历)
+    if config.get("intel.builtin_enrich", True):
+        from .ir_intel import enrich_finding
+        for f in findings:
+            enrich_finding(f)
     return findings
 
 

@@ -52,6 +52,7 @@
   ],
   "beacon_port_blacklist": [53, 123, 137, 138, 1900, 5353, 5355],
   "intel": {
+    "builtin_enrich": true,
     "online_lookup": false,
     "provider": "vt",
     "api_key": "",
