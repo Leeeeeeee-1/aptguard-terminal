@@ -28,6 +28,7 @@ def make_flow(table, src, dst, sport, dport, proto="TCP", nbytes=1000,
     f = {"key": "|".join(str(x) for x in key), "proto": proto,
          "src_ip": src, "src_port": sport, "dst_ip": dst, "dst_port": dport,
          "packets": 1, "bytes": nbytes, "bytes_out": out,
+         "bytes_src": out, "bytes_dst": 0,
          "first": last, "last": last, "syn": 0, "fin": 0, "rst": 0, "psh": 0,
          "pid": None, "process": process, "tags": [], "ioc": False,
          "ts": deque(ts if ts is not None else [last]),
@@ -126,6 +127,41 @@ class TestScriptInjection(unittest.TestCase):
         s = self._script([f])
         self.assertIn("remoteip=45.33.20.86", s)
 
+    def test_invalid_ip_action_skipped_both_formats(self):
+        for bad in ("-h", "999.1.1.1", "1.2.3.4 & calc"):
+            f = threat.finding("critical", "t", "T1071", evidence=["e"],
+                               actions=[threat._act("block_ip_out", "d", ip=bad)])
+            for fmt in ("bat", "ps1"):
+                s = self._script([f], fmt)
+                self.assertNotIn(bad, s)
+                self.assertIn("[已跳过]", s)
+
+    def test_ps1_uses_valid_syntax(self):
+        # PS 无 rem / move /y / %VAR%, 必须换成 # / Move-Item / $env:
+        acts = [
+            threat._act("quarantine_file", "d", path="C:\\tmp\\evil.exe"),
+            threat._act("del_host_line", "d", line="x"),
+        ]
+        f = threat.finding("high", "t", "T1562.001", evidence=["e"], actions=acts)
+        s = self._script([f], "ps1")
+        self.assertIn("Move-Item -Force", s)
+        self.assertIn("$env:SystemDrive", s)
+        self.assertNotIn("move /y", s)
+        self.assertNotIn("rem ", s)
+        self.assertIn("# (", s)  # del_host_line 用 # 注释
+
+    def test_missing_param_reports_cleanly(self):
+        # 直接验证 execute_action 的缺参分支(平台检查在前, 用 mock 绕过)
+        orig_win, orig_run = ex.IS_WINDOWS, ex.run_cmd
+        try:
+            ex.IS_WINDOWS = True
+            ex.run_cmd = lambda *a, **k: (0, "mocked")
+            r = ex.execute_action("block_ip_out", {})
+            self.assertFalse(r["ok"])
+            self.assertIn("参数缺失", r["output"])
+        finally:
+            ex.IS_WINDOWS, ex.run_cmd = orig_win, orig_run
+
 
 class TestAnalysisModel(unittest.TestCase):
     def test_exfil_counts_outbound_only(self):
@@ -195,13 +231,15 @@ class TestAnalysisModel(unittest.TestCase):
 
     def test_reresolve_endpoints(self):
         t = new_table()
-        f = make_flow(t, "8.8.8.8", HOST, 443, 50000)
-        # 模拟导入期方向缺失
+        f = make_flow(t, "8.8.8.8", HOST, 443, 50000, nbytes=900, out=700)
+        # 模拟导入期方向缺失: 该流 canonical src=远端, 出站字节实际在 dst 方向
         f.pop("local_ip", None)
         f.pop("remote_ip", None)
+        f["bytes_src"], f["bytes_dst"] = 200, 700
         t.reresolve_endpoints()
         self.assertEqual(f["local_ip"], HOST)
         self.assertEqual(f["remote_ip"], "8.8.8.8")
+        self.assertEqual(f["bytes_out"], 700)  # 出站字节按推断主机重算, 非首包近似
 
 
 class TestHotPath(unittest.TestCase):

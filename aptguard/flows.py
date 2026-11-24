@@ -118,6 +118,8 @@ class FlowTable(object):
                          "proto": proto, "src_ip": src_ip, "src_port": sport,
                          "dst_ip": dst_ip, "dst_port": dport,
                          "packets": 0, "bytes": 0, "bytes_out": 0,
+                         # 按 canonical 方向累计字节, 供主机推断后重算出站流量
+                         "bytes_src": 0, "bytes_dst": 0,
                          "first": ts, "last": ts,
                          "syn": 0, "fin": 0, "rst": 0, "psh": 0,
                          "pid": None, "process": None, "tags": [], "ioc": False,
@@ -131,11 +133,14 @@ class FlowTable(object):
                     # LRU: 活跃流移到队尾, 淘汰时优先丢弃最久未活动的流
                     self.flows.move_to_end(key)
 
-                # 方向样本: 与 host_ips 无关, 始终按 canonical src/dst 记录
+                # 方向样本与字节: 与 host_ips 无关, 始终按 canonical src/dst 记录,
+                # 供主机推断后精确重算出站字节(修复离线首包近似)
                 if src_ip == f["src_ip"]:
                     f["ts_src"].append(ts)
+                    f["bytes_src"] += plen
                 else:
                     f["ts_dst"].append(ts)
+                    f["bytes_dst"] += plen
 
                 # 计算本机/远端端点(基于实际IP)。host_ips 可能后置刷新, 故每包重算。
                 if src_ip in self.host_ips and dst_ip not in self.host_ips:
@@ -235,17 +240,20 @@ class FlowTable(object):
         return None
 
     def reresolve_endpoints(self):
-        """host_ips 变化后(如离线推断完成)重算所有流的本机/远端端点。
-        方向时间戳样本(ts_src/ts_dst)与 host_ips 无关, 无需重建。"""
+        """host_ips 变化后(如离线推断完成)重算所有流的本机/远端端点与出站字节。
+        方向时间戳样本(ts_src/ts_dst)与方向字节(bytes_src/bytes_dst)与 host_ips 无关,
+        无需重建; 仅按推断出的 local_ip 重算 bytes_out, 消除离线首包近似。"""
         with self.lock:
             for f in self.flows.values():
                 s, d = f["src_ip"], f["dst_ip"]
                 if s in self.host_ips and d not in self.host_ips:
                     f["local_ip"], f["local_port"] = s, f["src_port"]
                     f["remote_ip"], f["remote_port"] = d, f["dst_port"]
+                    f["bytes_out"] = f.get("bytes_src", 0)
                 elif d in self.host_ips and s not in self.host_ips:
                     f["local_ip"], f["local_port"] = d, f["dst_port"]
                     f["remote_ip"], f["remote_port"] = s, f["src_port"]
+                    f["bytes_out"] = f.get("bytes_dst", 0)
 
     def out_samples(self, f):
         """取出站方向时间戳样本: 依据当前 local_ip 选择 canonical 方向deque"""

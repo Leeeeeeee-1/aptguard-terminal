@@ -393,10 +393,13 @@ def execute_action(action_type, params):
     if not IS_WINDOWS:
         return _fail("处置执行仅支持Windows环境(当前为演示/分析模式)")
     params = params or {}
+    missing = [k for k in meta["params"] if k not in params]
+    if missing:
+        return _fail("参数缺失: %s" % ", ".join(missing))
     try:
         result = meta["handler"](*[params[k] for k in meta["params"]])
     except TypeError as e:
-        result = _fail("参数缺失: %s" % e)
+        result = _fail("参数类型错误: %s" % e)
     except Exception as e:
         result = _fail("执行异常: %s" % e)
     audit(action_type, params, result.get("ok"), result.get("output", ""))

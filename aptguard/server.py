@@ -31,6 +31,7 @@ class AppState(object):
         self.system_time = None
         self.system_error = ""
         self.demo = False
+        self.bind_host = None       # 实际Web监听地址(main.py 启动时回填)
         self.started_at = now_ts()
         self._net_cache = (0, (-1, -1), [])
         self._topo_cache = (0, None)
@@ -144,11 +145,20 @@ def create_app(state):
         from urllib.parse import urlparse
         if not request.path.startswith("/api/"):
             return None
-        host = (request.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
-        if host not in ("127.0.0.1", "localhost", "::1"):
+        # 允许的 Host/Origin: 回环地址 + 本机全部网卡IP + 用户显式绑定的地址。
+        # 这样 --host 非回环时局域网可访问, 同时仍拦截 evil.com 之类 rebinding。
+        allowed = {"127.0.0.1", "localhost", "::1"}
+        try:
+            allowed |= set(host_info().get("ips") or [])
+        except Exception:
+            pass
+        if state.bind_host and state.bind_host not in ("0.0.0.0", "::", ""):
+            allowed.add(state.bind_host)
+        host = (request.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        if host not in {a.lower() for a in allowed}:
             return _json({"error": "forbidden host (DNS rebinding?)"}, 403)
         origin = request.headers.get("Origin")
-        if origin is not None and (urlparse(origin).hostname or "") not in ("127.0.0.1", "localhost", "::1"):
+        if origin is not None and (urlparse(origin).hostname or "").lower() not in {a.lower() for a in allowed}:
             return _json({"error": "cross-origin request"}, 403)
         if request.method in ("POST", "PUT", "DELETE"):
             if request.is_json:

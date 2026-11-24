@@ -83,13 +83,17 @@ def do_cleanup(full_wipe=False):
     removed = 0
     if CAPTURES_DIR.exists():
         try:
-            shutil.rmtree(CAPTURES_DIR, ignore_errors=True)
-            removed += 1
-            print("[i] 已删除目录: %s" % CAPTURES_DIR.name, flush=True)
+            for fn in os.listdir(CAPTURES_DIR):
+                if fn == ".gitkeep":  # 保留占位文件, 避免清理后版本库出现删除
+                    continue
+                p = CAPTURES_DIR / fn
+                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink()
+                removed += 1
+            print("[i] 已清理抓包目录: %s" % CAPTURES_DIR.name, flush=True)
         except Exception as e:
-            print("[!] 删除失败 %s: %s" % (CAPTURES_DIR, e), flush=True)
+            print("[!] 清理失败 %s: %s" % (CAPTURES_DIR, e), flush=True)
     if DATA_DIR.exists():
-        keep = {"action_log.json", "quarantine_manifest.json"}
+        keep = {"action_log.json", "quarantine_manifest.json", ".gitkeep"}
         for fn in os.listdir(DATA_DIR):
             if fn in keep:
                 continue
@@ -246,6 +250,7 @@ def main():
     port = args.port or int(config.get("web.port", 5000))
     if host not in ("127.0.0.1", "localhost", "::1"):
         log("[!] 警告: 监听非回环地址 %s, 同网段他人可访问界面与取证数据, 请确保网络可信" % host)
+    state.bind_host = host  # 供 Web 守卫放行显式绑定的非回环地址
     url = "http://%s:%s" % (host, port)
 
     if not args.no_browser and config.get("web.auto_browser", True):

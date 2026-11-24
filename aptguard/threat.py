@@ -8,6 +8,7 @@ import os
 
 from .util import (now_ts, fmt_ts, short_hash, parse_command_path,
                    path_is_suspicious, looks_mimic)
+from .execute import _valid_ip  # 与运行时执行器共用同一套IP白名单, 杜绝脚本/执行校验漂移
 
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
 SEV_CN = {"critical": "严重", "high": "高危", "medium": "中危", "low": "低危"}
@@ -468,20 +469,20 @@ def generate_response_script(findings, fmt="bat"):
     seen = set()
     import re as _re
     sep = " && " if fmt == "bat" else "\n"  # PS5.1 不支持 &&
+    ps = fmt == "ps1"
 
     def cmd_for(t, p):
         """生成一条处置命令; 参数非法返回 None(由调用方输出跳过注释)。
-        注意: 所有值来自攻击者可控的取证数据, 必须白名单校验"""
-        if t == "block_ip_out":
+        注意: 所有值来自攻击者可控的取证数据, 必须白名单校验。
+        输出同时适配 bat / PowerShell(PS 无 rem && move /y, 按 fmt 切换)。"""
+        if t in ("block_ip_out", "block_ip_in"):
             ip = p.get("ip")
-            if not _re.match(r"^[\d\.\,\-]+$", str(ip or "")):
+            if not _valid_ip(ip):  # 复用执行器白名单: 拒绝 -h/参数注入/非法地址
                 return None
-            return "netsh advfirewall firewall add rule name=\"APTDeny_%s\" dir=out action=block remoteip=%s" % (ip, ip)
-        if t == "block_ip_in":
-            ip = p.get("ip")
-            if not _re.match(r"^[\d\.\,\-]+$", str(ip or "")):
-                return None
-            return "netsh advfirewall firewall add rule name=\"APTDenyIn_%s\" dir=in action=block remoteip=%s" % (ip, ip)
+            name = "APTDenyIn_%s" if t == "block_ip_in" else "APTDeny_%s"
+            direction = "in" if t == "block_ip_in" else "out"
+            return ("netsh advfirewall firewall add rule name=\"%s\" dir=%s "
+                    "action=block remoteip=%s" % (name % ip, direction, ip))
         if t == "kill_pid":
             pid = p.get("pid")
             return "taskkill /f /t /pid %s" % pid if str(pid).isdigit() else None
@@ -492,7 +493,13 @@ def generate_response_script(findings, fmt="bat"):
         if t in ("quarantine_file", "remove_startup_file"):
             qpath = parse_command_path(p.get("path") or "") or p.get("path")
             q = _bat_q(qpath, r"^[A-Za-z]:\\[^<>|\r\n]{1,260}$")
-            return "move /y %s \"%s\"" % (q, _QUAR_DIR) if q else None
+            if not q:
+                return None
+            if ps:
+                # PS 无 move /y; 用 Move-Item -Force, 目标用 $env:SystemDrive
+                # 而非 bat 的 %SystemDrive%(PS 不会展开 %VAR%)
+                return "Move-Item -Force -LiteralPath %s -Destination \"$env:SystemDrive\\APTGuard_Quarantine\"" % q
+            return "move /y %s \"%s\"" % (q, _QUAR_DIR)
         if t == "task_delete":
             q = _bat_q(p.get("name"), r"^[\w\-\. \\$]{1,160}$")
             if not q:
@@ -533,14 +540,16 @@ def generate_response_script(findings, fmt="bat"):
             d = "explorer.exe" if p.get("field") == "Shell" else "C:\\Windows\\system32\\userinit.exe,"
             return "reg add \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon\" /v %s /t REG_SZ /d \"%s\" /f" % (p.get("field"), d)
         if t == "del_host_line":
-            return "rem (hosts行清理请使用界面一键处置, 脚本需手工编辑)"
+            note = "hosts行清理请使用界面一键处置, 脚本需手工编辑"
+            return ("# (%s)" % note) if ps else ("rem (%s)" % note)
         return None
 
     for f in findings:
         for a in f.get("actions") or []:
             c = cmd_for(a["type"], a.get("params", {}))
             if c is None:
-                c = "rem [已跳过] 参数含非法字符, 请人工核实: %s" % a.get("type")
+                c = ("# [已跳过] 参数含非法字符, 请人工核实: %s" % a.get("type")) if ps else \
+                    ("rem [已跳过] 参数含非法字符, 请人工核实: %s" % a.get("type"))
             if c not in seen:
                 seen.add(c)
                 cmds.append((f["title"], c))
