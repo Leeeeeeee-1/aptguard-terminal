@@ -4,6 +4,7 @@ import os
 import platform
 import socket
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 from ..util import IS_WINDOWS, is_admin, now_ts, fmt_ts, safe_jsonable
 from . import processes, events, registry, startup
@@ -29,6 +30,19 @@ def host_info():
     return info
 
 
+def _startup_light():
+    """快扫版启动项采集: 只取核心项, 跳过 Prefetch 枚举/netsh 防火墙查询等慢操作。"""
+    return {
+        "startup_folders": startup.startup_files(),
+        "scheduled_tasks": startup.scheduled_tasks(),
+        "wmi_subscriptions": startup.wmi_subscriptions(),
+        "hosts": startup.hosts_file(),
+        "firewall": [],
+        "prefetch": [],
+        "users": startup.local_users(),
+    }
+
+
 def collect_all(config, iocs=None, table=None):
     """执行完整取证采集。table 传入时同步更新抓包进程归属映射。"""
     out = {"supported": IS_WINDOWS, "collected_at": now_ts(),
@@ -44,36 +58,37 @@ def collect_all(config, iocs=None, table=None):
     if not admin:
         out["note"] = "未以管理员运行: Security事件日志/Prefetch 等将不可读"
 
-    # 1) 进程与网络连接
-    try:
-        proc = processes.get_processes_connections()
-        out["processes"] = proc["processes"]
-        out["connections"] = proc["connections"]
-        if table is not None:
-            table.update_conn_table(proc["port_map"])
-            table.attribute_processes()
-    except Exception as e:
-        out["processes"] = []
-        out["connections"] = []
-        out["error_processes"] = str(e)
+    # 四路取证并行: 进程/事件/注册表/启动项互不依赖, 串行时最慢的 wmic(45s)
+    # + reg递归(60s) + 事件查询会累加, 并行后总耗时≈最慢一路。
+    # 各路自带异常隔离, 单路失败不影响其余; 进程归属映射回主线程做(避免锁竞争)。
+    def _safe(name, fn, fallback):
+        try:
+            return fn()
+        except Exception as e:
+            out["error_%s" % name] = str(e)
+            return fallback
 
-    # 2) 事件日志
-    try:
-        out["events"] = events.collect(config)
-    except Exception as e:
-        out["events"] = {"errors": ["采集异常: %s" % e]}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        f_proc = ex.submit(_safe, "processes", processes.get_processes_connections,
+                           {"processes": [], "connections": [], "port_map": []})
+        f_evt = ex.submit(_safe, "events", lambda: events.collect(config),
+                          {"errors": []})
+        f_reg = ex.submit(_safe, "registry", registry.collect, {})
+        # 快扫模式: startup.collect 里的 Prefetch/防火墙/PS脚本块较慢且非核心,
+        # 用轻量版只取启动文件夹/计划任务/WMI/hosts/用户。
+        rapid = bool(config.get("collect.rapid", False))
+        f_sec = ex.submit(_safe, "startup",
+                          (lambda: _startup_light() if rapid else startup.collect()), {})
+        proc = f_proc.result()
+        out["events"] = f_evt.result()
+        reg = f_reg.result()
+        sec = f_sec.result()
 
-    # 3) 注册表自启动
-    try:
-        reg = registry.collect()
-    except Exception as e:
-        reg = {"error": str(e)}
-
-    # 4) 启动项/计划任务/WMI/hosts 等
-    try:
-        sec = startup.collect()
-    except Exception as e:
-        sec = {"error": str(e)}
+    out["processes"] = proc.get("processes", [])
+    out["connections"] = proc.get("connections", [])
+    if table is not None:
+        table.update_conn_table(proc.get("port_map") or [])
+        table.attribute_processes()
 
     out["autostart"] = {
         "run_keys": reg.get("run_keys", []),

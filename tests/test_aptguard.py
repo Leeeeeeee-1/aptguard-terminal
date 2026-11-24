@@ -469,6 +469,45 @@ class TestIntelAndCorrelation(unittest.TestCase):
         self.assertEqual(f["intel"]["builtin_family"], "cobaltstrike")
         self.assertIn("c2", f["tags"])
 
+    def test_parallel_collection_and_rapid(self):
+        import time
+        from aptguard.collectors import system
+        orig = (system.IS_WINDOWS, system.is_admin, system.host_info,
+                system.processes, system.events, system.registry, system.startup)
+        try:
+            system.IS_WINDOWS = True
+            system.is_admin = lambda: True
+            system.host_info = lambda: {"name": "t", "ips": []}
+            import types
+            def slow(name, d):
+                return lambda: {"tag": name}
+            system.processes = types.SimpleNamespace(
+                get_processes_connections=lambda: {"processes": [], "connections": [], "port_map": []})
+            system.events = types.SimpleNamespace(collect=lambda cfg: {"errors": []})
+            system.registry = types.SimpleNamespace(collect=lambda: {})
+            system.startup = types.SimpleNamespace(collect=lambda: {"prefetch": ["x"]})
+            # 并行: 四路各0.15s, 总耗时应≈0.2s而非0.6s
+            def delayed(name, d):
+                def f():
+                    time.sleep(d)
+                    return {"tag": name}
+                return f
+            system.processes.get_processes_connections = delayed("p", 0.15)
+            system.events.collect = delayed("e", 0.15)
+            system.registry.collect = delayed("r", 0.15)
+            system.startup.collect = delayed("s", 0.15)
+            cfg = new_config()
+            t0 = time.time()
+            out = system.collect_all(cfg, None, None)
+            self.assertLess(time.time() - t0, 0.5)
+            # rapid: 跳过prefetch(应为空), 走轻量startup
+            cfg.set_section("collect", dict(cfg.get("collect", {}), rapid=True))
+            out2 = system.collect_all(cfg, None, None)
+            self.assertEqual(out2["security"]["prefetch"], [])
+        finally:
+            (system.IS_WINDOWS, system.is_admin, system.host_info,
+             system.processes, system.events, system.registry, system.startup) = orig
+
     def test_correlation_builds_chains(self):
         from aptguard import correlation
         from aptguard.threat import finding

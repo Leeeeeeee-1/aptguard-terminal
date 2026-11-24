@@ -87,6 +87,7 @@ run.bat
 ```bat
 python main.py                     正常模式：自动取证采集 + 开始抓包 + 打开界面
 python main.py --demo              演示模式（合成数据预览）
+python main.py --rapid             应急快扫: 精简采集(事件减量/跳过Prefetch与防火墙查询), 规则全开
 python main.py --pcap x.pcap       离线分析 pcap 文件
 python main.py --no-capture        不抓包，仅系统取证
 python main.py --collect-only      仅导出取证JSON后退出
@@ -199,7 +200,10 @@ aptguard/
   - 现场发现新 IOC，直接往这几个字典加一行即可，改完即生效；低信誉 TLD（`.xyz/.top/...`）仅作 30 分弱加成，不单独判恶意。
   - 关闭开关：`config.json` → `intel.builtin_enrich=false`。
 - **重型功能按需**：在线查询（`intel.online_lookup`，默认关）、feed 导入、攻击链关联都是单独入口/页签，不进抓包→研判主路径，不影响扫描速度。
-- **快扫描**：抓包热路径无锁回调、增量统计、Top-N 堆选择；研判结果 8s 缓存。情报富化只在缓存失效时跑，不占逐包开销。
+- **快扫描**：
+  - 抓包热路径无锁回调、增量统计、Top-N 堆选择；研判结果 8s 缓存。情报富化只在缓存失效时跑，不占逐包开销。
+  - 系统取证四路（进程/事件/注册表/启动项）并行，总耗时≈最慢一路而非累加（`--rapid` 下实测 0.3s vs 串行 0.9s）。
+  - `python main.py --rapid` 应急快扫：事件条数减量、跳过 Prefetch 枚举与防火墙查询等慢项，**检测规则全开**，快速出结果。
 
 `captures/`、`data/` 为运行时目录（已加入 `.gitignore`，演示 pcap 缺失时自动重建）。
 
@@ -209,7 +213,7 @@ aptguard/
 python -m unittest discover -s tests -v
 ```
 
-40 例回归测试，覆盖：处置参数校验（IP/账户/WMI名）、处置脚本注入防护（bat/ps1）、检测模型（出站外传/低速分片/DNS心跳/短标签隧道/大TXT/时间窗横向/纵向/SYN扫描/DGA熵/非工作时间登录）、规则交叉去重、家族评分与抗污染、IOC元信息/过期、feed解析与demo隔离、情报隐私拦截、内置轻量富化、攻击链关联、缓存失效、热路径统计。不依赖 Windows/Npcap，在任意平台可跑。
+41 例回归测试，覆盖：处置参数校验（IP/账户/WMI名）、处置脚本注入防护（bat/ps1）、检测模型（出站外传/低速分片/DNS心跳/短标签隧道/大TXT/时间窗横向/纵向/SYN扫描/DGA熵/非工作时间登录）、规则交叉去重、家族评分与抗污染、IOC元信息/过期、feed解析与demo隔离、情报隐私拦截、内置轻量富化、攻击链关联、并行采集与快扫模式、缓存失效、热路径统计。不依赖 Windows/Npcap，在任意平台可跑。
 
 ## 七、常见问题
 

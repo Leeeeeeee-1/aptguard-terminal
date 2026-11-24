@@ -153,6 +153,7 @@ def wait_import(engine, timeout=600):
 def main():
     parser = argparse.ArgumentParser(
         description="APTGuard - 终端APT流量可视化分析与取证处置工具")
+    parser.add_argument("--rapid", action="store_true", help="应急快扫: 精简采集, 跳过慢项, 快速出结果")
     parser.add_argument("--no-capture", action="store_true", help="不启动抓包(仅取证/离线)")
     parser.add_argument("--pcap", metavar="FILE", help="离线分析指定 pcap 文件")
     parser.add_argument("--cleanup", action="store_true", help="清理工具运行痕迹(抓包/取证/缓存)")
@@ -171,6 +172,15 @@ def main():
         return
 
     config = Config()
+
+    if args.rapid:
+        # 应急快扫: 事件条数与采集项减半, 跳过慢项; 内置情报富化仍开(纯内存)
+        merged = dict(config.get("collect", {}))
+        merged.update({"rapid": True, "logon_max_events": 60,
+                       "failed_max_events": 60, "proc_events_max": 40,
+                       "powershell_max": 30})
+        config.set_section("collect", merged)
+        log("[!] 应急快扫模式: 精简采集(事件减量/跳过Prefetch与防火墙查询), 规则全开")
 
     if args.import_intel:
         from aptguard import intel_feed
