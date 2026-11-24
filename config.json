@@ -50,5 +50,11 @@
     "qq.com",
     "360.cn"
   ],
-  "beacon_port_blacklist": [53, 123, 137, 138, 1900, 5353, 5355]
+  "beacon_port_blacklist": [53, 123, 137, 138, 1900, 5353, 5355],
+  "intel": {
+    "online_lookup": false,
+    "provider": "vt",
+    "api_key": "",
+    "cache_ttl": 86400
+  }
 }

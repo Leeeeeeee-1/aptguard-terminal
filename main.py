@@ -158,6 +158,7 @@ def main():
     parser.add_argument("--cleanup", action="store_true", help="清理工具运行痕迹(抓包/取证/缓存)")
     parser.add_argument("--demo", action="store_true", help="演示模式(合成APT流量+模拟取证)")
     parser.add_argument("--collect-only", action="store_true", help="只执行系统取证并导出JSON后退出")
+    parser.add_argument("--import-intel", metavar="FILE", help="导入离线情报feed(自动识别格式)后退出")
     parser.add_argument("--iface", help="抓包网卡名(默认自动选择)")
     parser.add_argument("--bpf", help="BPF过滤表达式")
     parser.add_argument("--host", help="Web监听地址(默认127.0.0.1)")
@@ -170,6 +171,18 @@ def main():
         return
 
     config = Config()
+
+    if args.import_intel:
+        from aptguard import intel_feed
+        try:
+            parsed, fmt = intel_feed.load_feed(args.import_intel)
+            merged = intel_feed.merge_into(config.iocs_disk(), parsed)
+            config.save_iocs(merged)
+            n = sum(len(v) for v in parsed.values())
+            log("已导入 %s feed: %d 条IOC (格式: %s)" % (args.import_intel, n, fmt))
+        except Exception as e:
+            log("情报导入失败: %s" % e)
+        return
 
     table = FlowTable()
     dns = DnsTracker()

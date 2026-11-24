@@ -18,8 +18,11 @@
 | 系统取证 | 事件日志(wevtutil)、注册表自启动(reg)、计划任务/WMI订阅/IFEO/LSA/服务DLL/hosts/防火墙/Prefetch/进程 |
 | 威胁研判 | 规则引擎 + **MITRE ATT&CK 映射**、风险评分、仿冒进程名检测 |
 | **一键处置** | 告警/取证条目旁直接点击执行: 删启动项、删除计划任务、禁用服务、删IFEO/WMI、隔离文件、封禁IP、删除账户等（带二次确认+审计日志，全部写入 `data/action_log.json`） |
-| **家族知识库** | 内置 APT组织/C2框架/远控RAT/勒索/Webshell/挖矿 等家族信息, 与告警自动关联, 告警旁直接提示"疑似家族" |
+| **家族知识库** | 内置 27 个家族, 多信号加权评分关联(情报标注/特征词/专属TTP/端口), 通用TTP降噪、抗证据污染, 展示关联依据 |
 | **情报跳转** | 内置 VirusTotal/微步/奇安信TI/360TI/AbuseIPDB/Shodan/OTX/urlscan/MalwareBazaar 等一键跳转 |
+| **攻击链关联** | 按时间窗+共享实体把孤立告警串成多阶段攻击链, 评分+置信度, 单独页签展示 |
+| **离线情报导入** | URLhaus/OTX/MISP/STIX/纯文本 feed 增量导入, 带来源/置信度/过期(180天)元信息 |
+| **可选在线查询** | 默认关闭, 需自备API key; 私网/内网IOC一律不外发(隐私策略), 结果本地缓存 |
 | 处置脚本 | 每条告警附处置命令，一键生成 `处置.bat` / `处置.ps1` |
 | 报告 | 自包含 HTML 报告（拓扑图+告警+取证摘要+处置清单），可离线归档 |
 | IOC 管理 | 界面维护恶意 IP/域名/进程名/文件哈希，保存即时生效 |
@@ -87,6 +90,7 @@ python main.py --pcap x.pcap       离线分析 pcap 文件
 python main.py --no-capture        不抓包，仅系统取证
 python main.py --collect-only      仅导出取证JSON后退出
 python main.py --cleanup           清理工具运行痕迹(停实例/删抓包与取证数据/清缓存)
+python main.py --import-intel x.json   导入离线情报feed(自动识别格式)
 python main.py --iface "以太网"    指定网卡
 python main.py --port 8080         指定Web端口
 ```
@@ -154,16 +158,21 @@ python main.py --port 8080         指定Web端口
 "beacon_port_blacklist": [53, 123, ...]
 ```
 
-**iocs.json**（威胁情报，界面"情报IOC"页可编辑）：
+**iocs.json**（威胁情报，界面"情报IOC"页可编辑，兼容旧格式与带元信息的新格式）：
 
 ```json
 {
   "ips": ["1.2.3.4"],
-  "domains": ["evil.com"],
+  "domains": [
+    {"value": "evil.com", "confidence": 90, "source": "otx",
+     "family": "cobaltstrike", "expires": "2027-01-01", "tags": ["c2"]}
+  ],
   "process_names": ["svch0st.exe"],
   "file_hashes": ["<sha256/md5小写>"]
 }
 ```
+`confidence` 参与家族归属评分；`expires` 过期自动失效；`source != manual` 的条目给攻击链加成。
+界面"情报IOC"页可上传 feed 文件导入；在线查询默认关闭，开启需 `config.json` 配 `intel.online_lookup=true` + `api_key`。
 
 ## 六、数据与文件
 
@@ -188,7 +197,7 @@ aptguard/
 python -m unittest discover -s tests -v
 ```
 
-33 例回归测试，覆盖：处置参数校验（IP/账户/WMI名）、处置脚本注入防护（bat/ps1）、检测模型（出站外传/低速分片/DNS心跳/短标签隧道/大TXT/时间窗横向/纵向/SYN扫描/DGA熵/非工作时间登录）、规则交叉去重（外传/心跳分组）、家族关联降噪与抗污染、缓存失效、热路径增量统计。不依赖 Windows/Npcap，在任意平台可跑。
+39 例回归测试，覆盖：处置参数校验（IP/账户/WMI名）、处置脚本注入防护（bat/ps1）、检测模型（出站外传/低速分片/DNS心跳/短标签隧道/大TXT/时间窗横向/纵向/SYN扫描/DGA熵/非工作时间登录）、规则交叉去重、家族评分与抗污染、IOC元信息/过期、feed解析与demo隔离、情报隐私拦截、攻击链关联、缓存失效、热路径统计。不依赖 Windows/Npcap，在任意平台可跑。
 
 ## 七、常见问题
 

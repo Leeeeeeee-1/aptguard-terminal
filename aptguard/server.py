@@ -37,6 +37,7 @@ class AppState(object):
         self._topo_cache = (0, None)
         self._all_cache = (None, None)   # (key, findings) 告警合并结果缓存
         self._sys_cache = (None, None)   # (key, findings) 系统研判结果缓存
+        self._chain_cache = (None, None) # (findings对象, 攻击链) 关联结果缓存
         # CSRF 防护: 一次性token, 处置等敏感操作必须携带
         import secrets
         self.csrf_token = secrets.token_hex(24)
@@ -93,11 +94,21 @@ class AppState(object):
             seen[key] = f
             out.append(f)
         # 家族关联(快速了解威胁背景)
-        fam_hits = family_db.match_families(out)
+        fam_hits = family_db.match_families(out, self.config)
         for f in out:
             f["families"] = fam_hits.get(f["id"], [])
         self._all_cache = (cache_key, out)
         return out
+
+    def attack_chains(self):
+        """攻击链关联(复用 all_findings 缓存结果)。"""
+        findings = self.all_findings()
+        if self._chain_cache[0] is findings and self._chain_cache[1] is not None:
+            return self._chain_cache[1]
+        from .correlation import build_chains
+        chains = build_chains(findings, self.config)
+        self._chain_cache = (findings, chains)
+        return chains
 
     def topology(self, ttl=5.0):
         if time.time() - self._topo_cache[0] < ttl:
@@ -131,6 +142,14 @@ class AppState(object):
 def _json(obj, status=200):
     return Response(json.dumps(obj, ensure_ascii=False, default=str),
                     status=status, mimetype="application/json")
+
+
+def _invalidate_analysis_cache(state):
+    """IOC/配置变更后失效全部研判缓存。"""
+    state._net_cache = (0, (-1, -1), [])
+    state._all_cache = (None, None)
+    state._sys_cache = (None, None)
+    state._chain_cache = (None, None)
 
 
 def create_app(state):
@@ -308,19 +327,44 @@ def create_app(state):
     def api_attack():
         return _json({"rows": attack_summary(state.all_findings())})
 
+    # ------------------------------------------------ 攻击链关联
+    @app.route("/api/chains")
+    def api_chains():
+        return _json({"rows": state.attack_chains()})
+
     # ------------------------------------------------ IOC 管理
     @app.route("/api/iocs", methods=["GET"])
     def api_iocs_get():
         return _json(state.config.iocs())
 
+    @app.route("/api/iocs/full", methods=["GET"])
+    def api_iocs_full():
+        """带元信息的IOC(置信度/来源/家族/过期/tags), 供情报页展示。"""
+        return _json(state.config.iocs_full())
+
     @app.route("/api/iocs", methods=["POST"])
     def api_iocs_save():
         body = request.get_json(silent=True) or {}
         ok = state.config.save_iocs(body)
-        state._net_cache = (0, (-1, -1), [])
-        state._all_cache = (None, None)
-        state._sys_cache = (None, None)
+        _invalidate_analysis_cache(state)
         return _json({"ok": ok})
+
+    @app.route("/api/iocs/import", methods=["POST"])
+    def api_iocs_import():
+        """上传离线情报feed(URLhaus/OTX/MISP/STIX/纯文本), 增量合并。"""
+        fh = request.files.get("file")
+        if not fh:
+            return _json({"ok": False, "msg": "未收到文件"}, 400)
+        from . import intel_feed
+        raw = fh.read().decode("utf-8", "replace")
+        fmt = request.form.get("format") or "auto"
+        parsed = intel_feed.parse(raw, fmt)
+        merged = intel_feed.merge_into(state.config.iocs_disk(), parsed)
+        ok = state.config.save_iocs(merged)
+        if ok:
+            _invalidate_analysis_cache(state)
+        return _json({"ok": ok, "format": fmt,
+                      "count": sum(len(v) for v in parsed.values())})
 
     # ------------------------------------------------ 处置脚本
     @app.route("/api/respond")
@@ -393,6 +437,14 @@ def create_app(state):
         t = request.args.get("type", "ip")
         v = request.args.get("value", "")
         return _json({"rows": intel.build_urls(t, v)})
+
+    @app.route("/api/intel/lookup")
+    def api_intel_lookup():
+        """可选在线查询: 默认关闭; 私网/内网IOC一律不外发。"""
+        from .intel_lookup import lookup
+        t = request.args.get("type", "ip")
+        v = request.args.get("value", "")
+        return _json(lookup(t, v, state.config))
 
     # ------------------------------------------------ 报告
     @app.route("/api/report")

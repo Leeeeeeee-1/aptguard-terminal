@@ -3,6 +3,7 @@
 import json
 import os
 import threading
+import time
 from pathlib import Path
 
 from .util import load_json, save_json
@@ -53,6 +54,12 @@ DEFAULT_CONFIG = {
         "msftconnecttest.com", "office.com", "qq.com", "360.cn",
     ],
     "beacon_port_blacklist": [53, 123, 137, 138, 1900, 5353, 5355],
+    "intel": {
+        "online_lookup": False,   # 默认关闭: 不向第三方外发任何IOC
+        "provider": "vt",         # vt / otx
+        "api_key": "",            # 用户自备, 仅本地保存
+        "cache_ttl": 86400,
+    },
 }
 
 DEFAULT_IOCS = {
@@ -105,6 +112,8 @@ class Config(object):
             node[parts[-1]] = value
 
     # ------------------------------------------------------------ IOC
+    IOC_KEYS = ("ips", "domains", "process_names", "file_hashes")
+
     def iocs_stamp(self):
         """IOC 文件 mtime, 供上层缓存失效判断"""
         try:
@@ -112,25 +121,107 @@ class Config(object):
         except Exception:
             return 0.0
 
+    @staticmethod
+    def _ioc_value(item):
+        """兼容两种条目: 旧版字符串 '1.2.3.4' / 新版 {value,confidence,source,family,...}"""
+        if isinstance(item, str):
+            return item.strip()
+        if isinstance(item, dict):
+            return str(item.get("value") or item.get("ioc") or "").strip()
+        return ""
+
+    def _load_iocs_raw(self):
+        stamp = self.iocs_stamp()
+        if self._iocs_disk_cache[0] != stamp:
+            self._iocs_disk_cache = (
+                stamp, load_json(str(self.iocs_path), None) or dict(DEFAULT_IOCS))
+        return self._iocs_disk_cache[1]
+
+    def iocs_disk(self):
+        """磁盘上持久化的IOC(不含demo_iocs), 供feed导入合并基线使用,
+        避免演示数据被导入流程意外持久化。"""
+        disk = self._load_iocs_raw()
+        out = {}
+        for key in self.IOC_KEYS:
+            items = []
+            for item in list(disk.get(key) or []):
+                d = {"value": "", "confidence": 50, "source": "manual",
+                     "family": "", "expires": "", "tags": [], "note": ""}
+                if isinstance(item, str):
+                    d["value"] = item.strip()
+                elif isinstance(item, dict):
+                    d.update({k: v for k, v in item.items() if k in d})
+                    d["value"] = self._ioc_value(item)
+                if d["value"]:
+                    items.append(d)
+            out[key] = items
+        out["note"] = disk.get("note", DEFAULT_IOCS["note"])
+        return out
+
+    def iocs_full(self):
+        """带元信息的IOC(供情报页展示/评分), 条目统一为 dict:
+        {value, confidence, source, family, expires, tags, note}。
+        过期条目(expires<今天)自动过滤。"""
+        disk = self._load_iocs_raw()
+        today = time.strftime("%Y-%m-%d")
+        out = {}
+        for key in self.IOC_KEYS:
+            items = []
+            for item in list(disk.get(key) or []) + list((self.demo_iocs or {}).get(key) or []):
+                d = {"value": "", "confidence": 50, "source": "manual",
+                     "family": "", "expires": "", "tags": [], "note": ""}
+                if isinstance(item, str):
+                    d["value"] = item.strip()
+                elif isinstance(item, dict):
+                    d.update({k: v for k, v in item.items() if k in d})
+                    d["value"] = self._ioc_value(item)
+                if not d["value"]:
+                    continue
+                if d["expires"] and str(d["expires"]) < today:
+                    continue  # 过期情报不参与研判
+                items.append(d)
+            out[key] = items
+        out["note"] = disk.get("note", DEFAULT_IOCS["note"])
+        return out
+
     def iocs(self):
+        """兼容视图: {key: [值字符串, ...]}, 供分析器/研判器直接使用。"""
         with self._lock:
-            stamp = self.iocs_stamp()
-            if self._iocs_disk_cache[0] != stamp:
-                self._iocs_disk_cache = (
-                    stamp, load_json(str(self.iocs_path), None) or dict(DEFAULT_IOCS))
-            disk = self._iocs_disk_cache[1]
-            merged = dict(disk)
-            for key in ("ips", "domains", "process_names", "file_hashes"):
-                merged[key] = list(disk.get(key) or []) + list(self.demo_iocs.get(key) or [])
-            return merged
+            full = self.iocs_full()
+            out = {k: [d["value"] for d in full[k]] for k in self.IOC_KEYS}
+            out["note"] = full["note"]
+            return out
+
+    def ioc_meta(self, value):
+        """按值查元信息(置信度/家族/来源), 供家族归属评分使用。"""
+        with self._lock:
+            val = str(value or "").lower()
+            for key in self.IOC_KEYS:
+                for d in self.iocs_full()[key]:
+                    if d["value"].lower() == val:
+                        return d
+            return None
 
     def save_iocs(self, obj):
+        """保存IOC。接受旧格式(字符串数组)与新版对象数组, 原样保留元信息。"""
         clean = {}
-        for key in ("ips", "domains", "process_names", "file_hashes"):
+        for key in self.IOC_KEYS:
             items = obj.get(key) or []
             if isinstance(items, str):
                 items = [x.strip() for x in items.replace(",", "\n").splitlines()]
-            clean[key] = [x.strip() for x in items if str(x).strip()]
+            out = []
+            for item in items:
+                if isinstance(item, dict):
+                    d = {k: item[k] for k in ("value", "confidence", "source",
+                                              "family", "expires", "tags", "note")
+                         if k in item}
+                    if self._ioc_value(d):
+                        out.append(d)
+                else:
+                    v = str(item).strip()
+                    if v:
+                        out.append(v)
+            clean[key] = out
         clean["note"] = obj.get("note", DEFAULT_IOCS["note"])
         with self._lock:  # 防止并发保存互相覆盖
             ok = save_json(str(self.iocs_path), clean)

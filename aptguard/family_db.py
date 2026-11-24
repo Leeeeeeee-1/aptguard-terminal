@@ -218,46 +218,73 @@ _TTP_RARITY = _ttp_rarity()
 _TTP_MAX_COMMON = 6  # 被超过6个家族使用的TTP视为通用技术, 不单独作为关联依据
 
 
-def match_families(findings):
-    """把家族库与告警做关联, 返回 {finding_id: [{id,name,category,reason}]}。
-    关联强度: 专属特征词/进程名 > 专属TTP > 常见端口。
-    commands 不纳入关联证据——其中插值了攻击者可控的取证数据(注册表值名/命令行),
-    攻击者可埋关键词误导关联; 通用TTP也不单独命中以降噪。"""
+# 家族关联信号权重(越高越有区分度)
+SIG_WEIGHTS = {"ioc_family": 50, "keyword": 5, "exclusive_ttp": 3, "port": 1}
+FAMILY_MIN_SCORE = 3  # 低于此分不关联, 排除纯端口弱信号
+
+
+def match_families(findings, config=None):
+    """把家族库与告警做关联, 返回 {finding_id: [{id,name,category,reason,score,evidence}]}。
+    评分制: IOC情报家族(+50) > 特征词(+5) > 专属TTP(+3) > 常见端口(+1), 多信号累加。
+    commands 不纳入证据——其中插值了攻击者可控的取证数据(注册表值名/命令行),
+    攻击者可埋关键词误导关联; 通用TTP(共享>6家族)不计分以降噪。"""
     result = {}
     for f in findings:
         # 关联证据只用研判器生成的描述/标题/证据, 排除攻击者可控的 commands
         hay = " ".join([f.get("title", ""), f.get("description", ""),
                         " ".join(f.get("evidence") or [])]).lower()
         attack_ids = {f.get("attack", {}).get("id", "")}
+        intel = f.get("intel") or {}
+        ioc_vals = [str(v).lower() for k in ("ips", "domains", "hashes", "process")
+                    for v in (intel.get(k) or [])]
+        # 查每个IOC值的情报家族(带置信度)
+        meta_families = {}
+        if config is not None and ioc_vals:
+            try:
+                for val in ioc_vals:
+                    meta = config.ioc_meta(val)
+                    if meta and meta.get("family"):
+                        fam_id = str(meta["family"]).lower()
+                        conf = int(meta.get("confidence") or 50)
+                        meta_families[fam_id] = max(meta_families.get(fam_id, 0), conf)
+            except Exception:
+                pass
         scored = []
         for fam in FAMILY_DB:
-            score, reason = 0, ""
-            # 1) 特征词/进程名(最高置信)
+            score, ev = 0, []
+            # 1) IOC情报直接标注家族(最高置信, 按confidence加权)
+            if fam["id"] in meta_families:
+                score = max(score, min(50, meta_families[fam["id"]]))
+                ev.append("情报标注 %s" % fam["id"])
+            # 2) 特征词/进程名
             for kw in fam.get("keywords", []) + fam.get("process_hints", []):
                 if kw and kw.lower() in hay:
-                    score, reason = 5, "特征词 %s" % kw
+                    score += SIG_WEIGHTS["keyword"]
+                    ev.append("特征词 %s" % kw)
                     break
-            # 2) 专属TTP(稀缺技术), 通用TTP不单独命中
-            if not reason and f.get("severity") in ("critical", "high"):
+            # 3) 专属TTP(稀缺技术)
+            if f.get("severity") in ("critical", "high"):
                 for tid in fam.get("ttps", []):
                     if tid in attack_ids and _TTP_RARITY.get(tid, 0) <= _TTP_MAX_COMMON:
-                        score, reason = 3, "专属技术 %s" % tid
+                        score += SIG_WEIGHTS["exclusive_ttp"]
+                        ev.append("专属技术 %s" % tid)
                         break
-            # 3) 常见端口(弱信号, 且需高危害告警)
-            if not reason and f.get("severity") in ("critical", "high"):
+            # 4) 常见端口(弱信号)
+            if f.get("severity") in ("critical", "high"):
                 for p in fam.get("ports") or []:
                     if re.search(r"[:：端口]%d\b" % p, hay) or ":%d " % p in hay:
-                        score, reason = 1, "常见端口 %d" % p
+                        score += SIG_WEIGHTS["port"]
+                        ev.append("常见端口 %d" % p)
                         break
-            if reason:
-                scored.append((score, fam, reason))
-        # 按置信度排序, 同分按家族名稳定排序, 最多保留3个
+            if score >= FAMILY_MIN_SCORE:
+                scored.append((score, fam, "; ".join(ev)))
+        # 按分数排序, 同分按家族名稳定排序, 最多保留3个
         scored.sort(key=lambda x: (-x[0], x[1]["id"]))
         if scored:
             result[f["id"]] = [
-                {"id": fam["id"], "name": fam["name"],
-                 "category": fam["category"], "reason": reason}
-                for _, fam, reason in scored[:3]]
+                {"id": fam["id"], "name": fam["name"], "category": fam["category"],
+                 "reason": reason, "score": score, "evidence": reason}
+                for score, fam, reason in scored[:3]]
     return result
 
 

@@ -390,6 +390,89 @@ class TestCrossModule(unittest.TestCase):
         self.assertTrue(any("C2回连" in f["title"] for f in fs))
 
 
+class TestIntelAndCorrelation(unittest.TestCase):
+    def test_ioc_meta_roundtrip_and_expiry(self):
+        from aptguard.config import Config
+        import tempfile
+        c = Config(root=tempfile.mkdtemp())
+        c.save_iocs({"domains": [
+            {"value": "evil.com", "confidence": 90, "source": "otx",
+             "family": "cobaltstrike", "expires": "2027-01-01"},
+            {"value": "expired.com", "expires": "2020-01-01"},
+            "plain.com",
+        ]})
+        self.assertEqual(c.iocs()["domains"], ["evil.com", "plain.com"])
+        self.assertEqual(c.ioc_meta("evil.com")["family"], "cobaltstrike")
+        self.assertIsNone(c.ioc_meta("expired.com"))
+
+    def test_feed_parsers(self):
+        from aptguard import intel_feed
+        plain = intel_feed.parse("1.2.3.4\nevil.example.com\n" + "a" * 64, "plain")
+        self.assertEqual(len(plain["ips"]), 1)
+        self.assertEqual(len(plain["domains"]), 1)
+        self.assertEqual(len(plain["file_hashes"]), 1)
+        otx = intel_feed.parse({"pulses": [{"name": "APT28", "indicators": [
+            {"indicator": "evil.otx.com", "type": "Domain", "tags": ["c2"]},
+            {"indicator": "5.6.7.8", "type": "IPv4"},
+        ]}]}, "otx")
+        self.assertEqual(otx["domains"][0]["family"], "APT28")
+        self.assertEqual(otx["ips"][0]["source"], "otx")
+
+    def test_feed_import_ignores_demo_iocs(self):
+        from aptguard import intel_feed
+        import tempfile
+        c = Config(root=tempfile.mkdtemp())
+        c.demo_iocs = {"domains": ["demo-only.evil.com"]}
+        # iocs_full 含演示IOC, iocs_disk 不含
+        self.assertIn("demo-only.evil.com", c.iocs()["domains"])
+        self.assertNotIn("demo-only.evil.com", [d["value"] for d in c.iocs_disk()["domains"]])
+        parsed = intel_feed.parse("real.evil.com", "plain")
+        merged = intel_feed.merge_into(c.iocs_disk(), parsed)
+        c.save_iocs(merged)
+        # 保存后重新构造(模拟重启), 持久化数据里不应有演示IOC
+        c2 = Config(root=c.config_path.parent)
+        self.assertNotIn("demo-only.evil.com", c2.iocs()["domains"])
+        self.assertIn("real.evil.com", c2.iocs()["domains"])
+
+    def test_intel_lookup_privacy_block(self):
+        from aptguard import intel_lookup
+        c = new_config()
+        for v in ("192.168.1.1", "127.0.0.1", "10.0.0.1", "pc-001", "evil.local"):
+            r = intel_lookup.lookup("ip", v, c)
+            self.assertTrue(r["blocked"], v)
+            self.assertFalse(r["queried"], v)
+
+    def test_family_score_and_evidence(self):
+        from aptguard import family_db
+        f = {"id": "scoretest", "title": "PowerShell下载执行", "description": "mimikatz 痕迹",
+             "evidence": ["目标: 1.2.3.4"], "attack": {"id": "T1059.001"},
+             "severity": "critical", "commands": []}
+        hits = family_db.match_families([f])
+        self.assertIn("scoretest", hits)
+        self.assertTrue(all(h["score"] >= family_db.FAMILY_MIN_SCORE for h in hits["scoretest"]))
+        self.assertTrue(all(h.get("evidence") for h in hits["scoretest"]))
+
+    def test_correlation_builds_chains(self):
+        from aptguard import correlation
+        from aptguard.threat import finding
+        import time
+        now = time.time()
+        fs = [
+            finding("high", "执行", "T1059.001", evidence=["用户: admin"],
+                    intel={"process": ["svch0st.exe"]}),
+            finding("critical", "持久化", "T1547.001", evidence=["名称: RunKey"],
+                    intel={"process": ["svch0st.exe"]}),
+            finding("high", "C2", "T1071.001", evidence=["目标: 8.8.8.8"],
+                    intel={"domains": ["evil.com"]}),
+        ]
+        for f in fs:
+            f["time"] = now
+        chains = correlation.build_chains(fs, new_config())
+        self.assertTrue(chains)
+        self.assertGreaterEqual(len(chains[0]["stages"]), 2)
+        self.assertIn("score", chains[0])
+
+
 class TestHotPath(unittest.TestCase):
     def setUp(self):
         try:

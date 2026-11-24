@@ -7,12 +7,12 @@ const SEV_COLOR = {critical: "#ff4d5e", high: "#ff9f43", medium: "#4ea8ff", low:
 const CAT_COLORS = ["#38bdf8", "#a78bfa", "#fbbf24", "#60a5fa", "#ff4d5e"];
 const PAGE_TITLES = {
   topo: "拓扑总览", flows: "会话分析", dns: "DNS与域名", alerts: "告警与IOC",
-  system: "系统取证", attack: "ATT&CK 映射", family: "家族知识库",
+  system: "系统取证", chains: "攻击链关联", attack: "ATT&CK 映射", family: "家族知识库",
   iocs: "情报IOC", respond: "处置方案",
 };
 
 let state = {
-  tab: "topo", overview: null, topo: null, findings: [], attack: [],
+  tab: "topo", overview: null, topo: null, findings: [], attack: [], chains: [], iocMeta: null,
   sevFilter: "", intelSites: null, detailNode: null,
   topoChart: null, histChart: null, familyOpen: {},
   topoSig: null, detailToken: 0, sysPollTimer: null,
@@ -96,7 +96,9 @@ function intelRow(intel) {
     parts.push('<span class="lbl">' + (type === "ip" ? "IP情报" : type === "domain" ? "域名情报" :
       type === "hash" ? "哈希情报" : "文件情报") + ':</span>' +
       sites.map(s => '<a href="' + esc(s.url.replace("{v}", encodeURIComponent(v))) +
-        '" target="_blank" rel="noopener">' + esc(s.name) + "</a>").join(""));
+        '" target="_blank" rel="noopener">' + esc(s.name) + "</a>").join("") +
+      ' <a href="#" class="intel-lookup" data-type="' + esc(type) + '" data-value="' + esc(v) +
+      '" style="color:#7ee787">在线查询</a>');
   };
   add("ip", intel.ips);
   add("domain", intel.domains);
@@ -116,6 +118,24 @@ document.addEventListener("click", e => {
   // 家族徽章(事件委托, 避免inline JS上下文的转义问题)
   const fam = e.target.closest("[data-family]");
   if (fam) { showFamily(fam.dataset.family); return; }
+  const lk = e.target.closest(".intel-lookup");
+  if (lk) {
+    e.preventDefault();
+    const type = lk.dataset.type, value = lk.dataset.value;
+    toast("查询中…");
+    api("/api/intel/lookup?type=" + encodeURIComponent(type) + "&value=" + encodeURIComponent(value))
+      .then(r => {
+        if (r.blocked) { toast("已拦截: " + r.error, false); return; }
+        if (r.data) {
+          const d = r.data;
+          const sum = d.malicious != null
+            ? ("恶意 " + d.malicious + "/" + d.total + " · 标签 " + (d.tags || []).slice(0, 4).join(","))
+            : ("情报命中 " + (d.pulse_count != null ? d.pulse_count + " 条" : JSON.stringify(d).slice(0, 60)));
+          toast((r.cached ? "[缓存] " : "") + sum, d.malicious === 0);
+        } else { toast(r.error || "无情报结果", false); }
+      }).catch(err => toast("查询失败: " + err, false));
+    return;
+  }
   const el = e.target.closest("[data-action]");
   if (!el) return;
   e.stopPropagation();
@@ -179,7 +199,7 @@ function switchTab(name) {
   $("#pageTitle").textContent = PAGE_TITLES[name] || name;
   const renderers = {
     topo: renderTopo, flows: renderFlows, dns: renderDns, alerts: renderFindings,
-    system: renderSystem, attack: renderAttack, family: renderFamilies,
+    system: renderSystem, chains: renderChains, attack: renderAttack, family: renderFamilies,
     iocs: renderIocs, respond: renderRespond,
   };
   if (renderers[name]) renderers[name]();
@@ -565,8 +585,9 @@ function paintFindings() {
     (f.attack.id ? '<span class="ack">' + esc(f.attack.id) + " " + esc(f.attack.name) + "</span>" : "") +
     (f.families || []).map(h =>
       '<span class="famchip" data-family="' + esc(h.id) + '" style="background:rgba(255,255,255,.06);color:' +
-      esc(famColor(h.category)) + '" title="' + esc(h.reason) + '">🦠 ' +
-      esc(h.name) + "</span>").join("") +
+      esc(famColor(h.category)) + '" title="' + esc(h.evidence || h.reason) + '">🦠 ' +
+      esc(h.name) + (h.score ? ' <span class="muted">(' + esc(h.score) + ')</span>' : '') +
+      "</span>").join("") +
     '<span class="src">' + (f.source === "system" ? "系统取证" : "流量分析") + " · " + fmtTs(f.time) + "</span></div>" +
     (f.description ? '<div class="desc">' + esc(f.description) + "</div>" : "") +
     (f.evidence && f.evidence.length ? "<ul>" + f.evidence.slice(0, 8).map(e => "<li>" + esc(e) + "</li>").join("") + "</ul>" : "") +
@@ -764,6 +785,35 @@ $("#btnRefreshSys").onclick = async () => {
 };
 
 /* ---------------- ATT&CK ---------------- */
+async function renderChains() {
+  const view = $("#chainView");
+  view.innerHTML = '<div class="muted pad">关联中…</div>';
+  try {
+    const d = await api("/api/chains");
+    state.chains = d.rows || [];
+    if (!state.chains.length) {
+      view.innerHTML = '<div class="muted pad">未发现多阶段攻击链。单条告警请查看"告警与IOC"页。</div>';
+      return;
+    }
+    const confColor = {"高": "#ff4d5e", "中": "#ff9f43", "低": "#4ea8ff"};
+    view.innerHTML = state.chains.map((c, i) => {
+      const stages = (c.stages || []).map(s => '<span class="ack">' + esc(s) + '</span>').join(' → ');
+      const rows = (c.findings || []).map(f =>
+        '<li><span class="sevtag ' + f.severity + '">' + esc(SEV_CN[f.severity] || f.severity) +
+        '</span> ' + esc(f.title) + ' <span class="muted">' + esc(fmtTs(f.time)) + '</span></li>').join('');
+      const ents = (c.entities || []).slice(0, 12).map(e => esc(e[1])).join(', ');
+      return '<div class="finding ' + (c.confidence === '高' ? 'critical' : c.confidence === '中' ? 'high' : 'medium') + '" style="margin-bottom:10px">' +
+        '<div class="head"><span class="title">攻击链 #' + (i + 1) + ': ' + stages + '</span>' +
+        '<span class="ack" style="color:' + (confColor[c.confidence] || '#888') + '">置信度 ' + esc(c.confidence) +
+        ' · 评分 ' + esc(c.score) + '</span></div>' +
+        '<ul>' + rows + '</ul>' +
+        (ents ? '<div class="desc">关联实体: ' + ents + '</div>' : '') +
+        '</div>';
+    }).join('');
+  } catch (e) { view.innerHTML = '<div class="muted pad">关联失败: ' + esc(String(e)) + '</div>'; }
+}
+$("#btnRefreshChains").onclick = renderChains;
+
 async function renderAttack() {
   try {
     const d = await api("/api/attack");
@@ -823,17 +873,32 @@ $("#familySearch").oninput = paintFamilies;
 /* ---------------- IOC ---------------- */
 async function renderIocs() {
   try {
-    const d = await api("/api/iocs");
-    $("#iocIps").value = (d.ips || []).join("\n");
-    $("#iocDomains").value = (d.domains || []).join("\n");
-    $("#iocProcs").value = (d.process_names || []).join("\n");
-    $("#iocHashes").value = (d.file_hashes || []).join("\n");
+    const d = await api("/api/iocs/full");
+    state.iocMeta = d;
+    const vals = key => (d[key] || []).map(x => typeof x === 'string' ? x : x.value);
+    $("#iocIps").value = vals('ips').join("\n");
+    $("#iocDomains").value = vals('domains').join("\n");
+    $("#iocProcs").value = vals('process_names').join("\n");
+    $("#iocHashes").value = vals('file_hashes').join("\n");
   } catch (e) {}
+}
+// 把文本行映射回IOC对象, 保留已存在的元信息(置信度/来源/家族/过期), 新行用默认值
+function iocLines(text, key) {
+  const old = {};
+  for (const x of ((state.iocMeta && state.iocMeta[key]) || [])) {
+    old[(typeof x === 'string' ? x : x.value).toLowerCase()] = x;
+  }
+  return text.split("\n").map(s => s.trim()).filter(Boolean).map(v => {
+    const m = old[v.toLowerCase()];
+    return (m && typeof m === 'object') ? m : v;
+  });
 }
 $("#btnSaveIocs").onclick = async () => {
   const body = {
-    ips: $("#iocIps").value.split("\n"), domains: $("#iocDomains").value.split("\n"),
-    process_names: $("#iocProcs").value.split("\n"), file_hashes: $("#iocHashes").value.split("\n"),
+    ips: iocLines($("#iocIps").value, 'ips'),
+    domains: iocLines($("#iocDomains").value, 'domains'),
+    process_names: iocLines($("#iocProcs").value, 'process_names'),
+    file_hashes: iocLines($("#iocHashes").value, 'file_hashes'),
   };
   const r = await api("/api/iocs", {
     method: "POST", headers: {"Content-Type": "application/json"},
@@ -841,6 +906,20 @@ $("#btnSaveIocs").onclick = async () => {
   });
   $("#iocMsg").textContent = r.ok ? "已保存并生效" : "保存失败";
   toast($("#iocMsg").textContent, r.ok);
+};
+$("#btnImportIocs").onclick = () => $("#iocFeedFile").click();
+$("#iocFeedFile").onchange = async e => {
+  const f = e.target.files[0];
+  if (!f) return;
+  const fd = new FormData();
+  fd.append("file", f);
+  try {
+    const r = await api("/api/iocs/import", {method: "POST", body: fd});
+    $("#iocMsg").textContent = "已导入 " + r.count + " 条IOC (" + r.format + ")";
+    toast($("#iocMsg").textContent, r.ok);
+    renderIocs();
+  } catch (err) { toast("导入失败: " + err, false); }
+  e.target.value = "";
 };
 
 /* ---------------- 处置 ---------------- */

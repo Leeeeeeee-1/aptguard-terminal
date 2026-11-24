@@ -21,6 +21,7 @@
       <a class="nav-item" data-tab="dns"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16"/></svg><span>DNS与域名</span></a>
       <a class="nav-item" data-tab="alerts"><svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 3H4z"/><path d="M10 22h4"/></svg><span>告警与IOC</span><span class="nav-badge hidden" id="alertBadge">0</span></a>
       <a class="nav-item" data-tab="system"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg><span>系统取证</span></a>
+      <a class="nav-item" data-tab="chains"><svg viewBox="0 0 24 24"><path d="M9 15l6-6M7 13l-2 2a3 3 0 004 4l2-2M17 11l2-2a3 3 0 00-4-4l-2 2"/></svg><span>攻击链</span></a>
       <a class="nav-item" data-tab="attack"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg><span>ATT&amp;CK</span></a>
       <a class="nav-item" data-tab="family"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 5v-3M12 22v-3M5 12H2M22 12h-3M7 7L5 5M19 5l-2 2M7 17l-2 2M19 19l-2-2"/></svg><span>家族知识库</span></a>
       <a class="nav-item" data-tab="iocs"><svg viewBox="0 0 24 24"><path d="M12 3l2 4 4 1-3 3 1 4-4-2-4 2 1-4-3-3 4-1z"/></svg><span>情报IOC</span></a>
@@ -103,6 +104,14 @@
         <div id="systemView"></div>
       </section>
 
+      <section id="tab-chains" class="page">
+        <div class="filterbar">
+          <span class="muted">把网络/DNS/系统告警按时间窗与共享实体串成攻击链, 多阶段+情报命中=高置信入侵事件</span>
+          <button id="btnRefreshChains" class="btn">⟳ 重新关联</button>
+        </div>
+        <div id="chainView"></div>
+      </section>
+
       <section id="tab-attack" class="page">
         <div class="tablewrap"><table id="attackTable">
           <thead><tr><th>技术ID</th><th>技术名称</th><th>战术</th><th>命中次数</th><th>相关告警</th></tr></thead>
@@ -126,8 +135,11 @@
         </div>
         <div class="filterbar">
           <button id="btnSaveIocs" class="btn primary">保存IOC（立即生效）</button>
+          <input type="file" id="iocFeedFile" accept=".txt,.csv,.json" style="display:none">
+          <button id="btnImportIocs" class="btn">导入情报feed</button>
           <span class="muted" id="iocMsg"></span>
         </div>
+        <div class="muted" style="padding:0 14px 10px">支持 URLhaus / OTX / MISP / STIX / 纯文本; 导入自动合并并标注来源与过期(180天)</div>
       </section>
 
       <section id="tab-respond" class="page">
