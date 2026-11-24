@@ -5,6 +5,7 @@
   intel:   {"ips":[], "domains":[], "hashes":[]} —— 情报平台跳转
 """
 import os
+import re
 
 from .util import (now_ts, fmt_ts, short_hash, parse_command_path,
                    path_is_suspicious, looks_mimic)
@@ -366,6 +367,28 @@ def analyze_system(system, iocs, config):
                         recommendation="确认是否为本人/运维登录; 若非授权来源, 一键封禁该IP。",
                         actions=[_act("block_ip_in", "封禁RDP来源 %s" % ip, ip=ip) for ip in ips[:5]],
                         intel={"ips": ips}))
+        # 非工作时间登录: 入侵者常选深夜/凌晨操作以避开关注
+        off_hours = int((config.get("analysis", {}) or {}).get("off_hours_start", 0))
+        off_end = int((config.get("analysis", {}) or {}).get("off_hours_end", 5))
+        night = []
+        for x in rdp:
+            t = str(x.get("time") or "")
+            m = re.search(r"\s(\d{1,2}):\d{2}", t)  # "YYYY-MM-DD HH:MM:SS"
+            if not m:
+                continue
+            h = int(m.group(1))
+            if (h >= off_hours or h < off_end) if off_hours > off_end else (off_hours <= h < off_end):
+                night.append(x)
+        if night:
+            add(finding("high", "非工作时间RDP登录", "T1021.001",
+                        description="检测到 %d 次非工作时间(%02d:00-%02d:00)的远程登录, 常见于入侵者规避监视" % (
+                            len(night), off_hours, off_end),
+                        evidence=["%s\t来源: %s\t账户: %s" % (
+                            x.get("time"), x.get("src_ip"), x.get("user")) for x in night[:8]],
+                        recommendation="核对是否为授权运维/加班; 若非, 立即修改口令并封禁来源IP。",
+                        actions=[_act("block_ip_in", "封禁非工作时间登录来源 %s" % x["src_ip"], ip=x["src_ip"])
+                                 for x in night[:5] if x.get("src_ip") and x["src_ip"] != "本机"],
+                        intel={"ips": sorted({x.get("src_ip") for x in night if x.get("src_ip") and x["src_ip"] != "本机"})}))
 
     for e in (events.get("proc_create") or []):
         cmdline = e.get("cmdline") or ""

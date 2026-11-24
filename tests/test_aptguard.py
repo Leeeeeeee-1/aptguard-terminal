@@ -242,6 +242,107 @@ class TestAnalysisModel(unittest.TestCase):
         self.assertEqual(f["bytes_out"], 700)  # 出站字节按推断主机重算, 非首包近似
 
 
+class TestNewRules(unittest.TestCase):
+    def _dns_rec(self, dns, name, base, count=1, ts=None, ent=1.0,
+                 txt_len=0, nx=0, label_len=5):
+        ts = ts or [NOW]
+        dns.domains[name] = {
+            "name": name, "base": base, "count": count, "nxdomain": nx,
+            "types": {}, "ips": set(), "txt": [], "first": ts[0], "last": ts[-1],
+            "max_label_len": label_len, "max_entropy": ent,
+            "ts": deque(ts), "max_txt_len": txt_len,
+        }
+
+    def test_dns_beacon_detected(self):
+        cfg = new_config()
+        dns = DnsTracker()
+        # 固定60秒周期查询同一短域名, 持续>120秒
+        ts = [NOW + i * 60 for i in range(15)]
+        self._dns_rec(dns, "c2.example.org", "example.org", count=15, ts=ts, ent=1.0)
+        fs = analyzer.dns_findings(dns, cfg, [])
+        self.assertTrue(any("DNS C2心跳" in f["title"] for f in fs))
+
+    def test_dns_beacon_ignores_irregular(self):
+        cfg = new_config()
+        dns = DnsTracker()
+        # 随机间隔(高抖动)不应判心跳
+        import random
+        rng = random.Random(1)
+        t, ts = NOW, []
+        for _ in range(15):
+            t += rng.randint(5, 300)
+            ts.append(t)
+        self._dns_rec(dns, "rand.example.org", "example.org", count=15, ts=ts)
+        fs = analyzer.dns_findings(dns, cfg, [])
+        self.assertFalse(any("DNS C2心跳" in f["title"] for f in fs))
+
+    def test_large_txt_tunnel_detected(self):
+        cfg = new_config()
+        dns = DnsTracker()
+        # 短标签但单个TXT响应很大(载荷外传)
+        dns.domains["a.exfil.com"] = {
+            "name": "a.exfil.com", "base": "exfil.com", "count": 3, "nxdomain": 0,
+            "types": {"TXT": 3}, "ips": set(), "txt": ["x" * 190],
+            "first": NOW, "last": NOW, "max_label_len": 1, "max_entropy": 0.5,
+            "ts": deque([NOW] * 3), "max_txt_len": 190,
+        }
+        fs = analyzer.dns_findings(dns, cfg, [])
+        self.assertTrue(any("DNS隧道" in f["title"] for f in fs))
+
+    def test_short_label_tunnel_detected(self):
+        cfg = new_config()
+        dns = DnsTracker()
+        import random
+        rng = random.Random(3)
+        names = []
+        for i in range(45):
+            label = "".join(rng.choice("abcdefghijklmnopqrstuvwxyz0123456789") for _ in range(8))
+            name = label + ".tun.com"
+            names.append(name)
+            self._dns_rec(dns, name, "tun.com", count=1, ent=util.entropy(label), label_len=8)
+        fs = analyzer.dns_findings(dns, cfg, [])
+        self.assertTrue(any("短标签DNS隧道" in f["title"] for f in fs))
+
+    def test_low_and_slow_exfil_detected(self):
+        cfg = new_config()
+        t = new_table()
+        # 单会话都低于100MB, 但10个会话聚合到同一目标达80MB
+        for i in range(10):
+            make_flow(t, HOST, "8.8.4.4", 50000 + i, 443,
+                      nbytes=8 * 1024 * 1024, out=8 * 1024 * 1024, last=NOW + i * 30)
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        titles = [f["title"] for f in fs]
+        self.assertTrue(any("低速分片外传" in x for x in titles))
+        self.assertFalse(any("单会话大流量外传" in x for x in titles))
+
+    def test_syn_scan_detected(self):
+        cfg = new_config()
+        t = new_table()
+        # 单目标10个端口, 每个流大量RST(高RST率), 端口数未达纵向阈值30
+        for p in range(1000, 1010):
+            f = make_flow(t, HOST, "8.8.8.8", 50000 + p, p, last=NOW, nbytes=100)
+            f["rst"], f["packets"] = 3, 4
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        self.assertTrue(any("SYN半开扫描" in f["title"] for f in fs))
+
+    def test_off_hours_rdp_login_detected(self):
+        cfg = new_config()
+        from aptguard.threat import analyze_system
+        sysdata = {
+            "supported": True,
+            "events": {"rdp_logons": [
+                {"time": "2026-11-23 03:15:00", "src_ip": "45.1.1.1", "user": "admin"},
+            ]},
+            "processes": [], "autostart": {}, "security": {},
+        }
+        fs = analyze_system(sysdata, cfg.iocs(), cfg)
+        self.assertTrue(any("非工作时间RDP登录" in f["title"] for f in fs))
+        # 工作时间登录不报
+        sysdata["events"]["rdp_logons"][0]["time"] = "2026-11-23 14:15:00"
+        fs2 = analyze_system(sysdata, cfg.iocs(), cfg)
+        self.assertFalse(any("非工作时间RDP登录" in f["title"] for f in fs2))
+
+
 class TestHotPath(unittest.TestCase):
     def setUp(self):
         try:

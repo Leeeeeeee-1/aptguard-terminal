@@ -30,6 +30,16 @@ DEFAULT_CONFIG = {
         "dga_min_entropy": 2.6,     # DGA 候选标签熵下限(排除手误/正常NXDOMAIN; 短标签熵上限低, 不宜过高)
         "dns_tunnel_min_label": 28, # 隧道判定: 最长标签长度
         "dns_tunnel_min_entropy": 3.2,  # 隧道判定: 标签熵
+        "dns_tunnel_max_txt": 180,  # 隧道判定: 单个TXT响应长度(载荷外传)
+        "dns_tunnel_min_subdoms": 40,  # 短标签隧道: 单基域唯一子域数阈值
+        "dns_beacon_min_packets": 12,  # DNS心跳: 同一域名最少查询次数
+        "dns_beacon_min_duration": 120,  # DNS心跳: 最短持续秒数
+        "agg_exfil_bytes": 52428800,    # 低速外传: 跨会话累计出站阈值(50MB)
+        "agg_exfil_min_flows": 5,       # 低速外传: 最少会话数
+        "scan_min_rst": 20,             # SYN扫描: 最少RST数
+        "scan_rst_ratio": 0.6,          # SYN扫描: RST占总包比例
+        "off_hours_start": 0,           # 非工作时间起点(小时, 含)
+        "off_hours_end": 5,             # 非工作时间终点(小时, 不含)
         "top_nodes": 300,           # 拓扑图最多展示节点数
     },
     "collect": {

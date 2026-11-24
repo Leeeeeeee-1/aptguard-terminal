@@ -3,7 +3,7 @@
 import heapq
 import socket
 import threading
-from collections import Counter
+from collections import Counter, deque
 
 from .util import entropy
 
@@ -71,11 +71,14 @@ class DnsTracker(object):
                     rec = {"name": qname, "base": self.base_of(qname),
                            "count": 0, "nxdomain": 0, "types": Counter(),
                            "ips": set(), "txt": [], "first": ts, "last": ts,
-                           "max_label_len": 0, "max_entropy": 0.0}
+                           "max_label_len": 0, "max_entropy": 0.0,
+                           "ts": deque(maxlen=512),   # 查询时序样本(供DNS心跳规律度判定)
+                           "max_txt_len": 0}         # 最大TXT响应长度(隧道载荷特征)
                     self.domains[qname] = rec
                 rec["count"] += 1
                 rec["last"] = max(rec["last"], ts)
                 rec["first"] = min(rec["first"], ts)
+                rec["ts"].append(ts)
                 if rcode == 3:
                     rec["nxdomain"] += 1
                 rec["types"][QTYPE_NAMES.get(qtype, str(qtype))] += 1
@@ -99,8 +102,11 @@ class DnsTracker(object):
                         self.ip_domains.setdefault(val, set()).add(qname)
                         cnt = self.ip_domain_counts.setdefault(val, {})
                         cnt[qname] = cnt.get(qname, 0) + 1
-                    if rtype == 16 and val and len(rec["txt"]) < 3:
-                        rec["txt"].append(val)
+                    if rtype == 16 and val:
+                        if len(val) > rec["max_txt_len"]:
+                            rec["max_txt_len"] = len(val)
+                        if len(rec["txt"]) < 3:
+                            rec["txt"].append(val)
                     rr = rr.payload if hasattr(rr, "payload") and hasattr(rr.payload, "rdata") else None
                     seen_rr += 1
         except Exception:
@@ -146,8 +152,17 @@ class DnsTracker(object):
                     "first": rec["first"], "last": rec["last"],
                     "max_label_len": rec["max_label_len"],
                     "max_entropy": rec["max_entropy"],
+                    "max_txt_len": rec.get("max_txt_len", 0),
                 })
             return out
+
+    def dns_beacon_candidates(self, min_packets=12):
+        """返回查询次数足够、带时序样本的域名记录, 供DNS心跳规律度判定。
+        在锁内拷贝一份快照返回, 避免分析期持锁。"""
+        with self.lock:
+            return [{"name": r["name"], "base": r["base"], "count": r["count"],
+                     "ts": list(r["ts"]), "first": r["first"], "last": r["last"]}
+                    for r in self.domains.values() if len(r.get("ts") or ()) >= min_packets]
 
     def nxdomain_records(self, min_label=8):
         """全量返回 NXDOMAIN 且标签够长的记录(不受 stats 的 count 排序截断影响)。

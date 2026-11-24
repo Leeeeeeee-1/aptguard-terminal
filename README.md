@@ -14,7 +14,7 @@
 | 访问拓扑 | 本机—进程—域名—远端IP 关系图（ECharts 力导向），威胁节点红色高亮 |
 | 会话分析 | 五元组聚合、字节/报文统计、进程归属（netstat 采样关联）、间隔序列 |
 | DNS 分析 | 域名统计、解析映射、TXT/熵特征，**DNS隧道/DGA 判定** |
-| 网络研判 | **C2 心跳检测**（周期规律度+最短持续时长）、内网横向扫描（滑动时间窗）、**纵向端口扫描**、出站大流量外传、IOC 匹配 |
+| 网络研判 | **C2 心跳**（TCP/域名双通道，周期规律度）、内网横向/纵向扫描、**SYN半开扫描**、单会话大流量 + **低速分片外传**（跨会话聚合）、**DNS隧道**（长标签/大TXT/海量短子域）、DGA、IOC 匹配 |
 | 系统取证 | 事件日志(wevtutil)、注册表自启动(reg)、计划任务/WMI订阅/IFEO/LSA/服务DLL/hosts/防火墙/Prefetch/进程 |
 | 威胁研判 | 规则引擎 + **MITRE ATT&CK 映射**、风险评分、仿冒进程名检测 |
 | **一键处置** | 告警/取证条目旁直接点击执行: 删启动项、删除计划任务、禁用服务、删IFEO/WMI、隔离文件、封禁IP、删除账户等（带二次确认+审计日志，全部写入 `data/action_log.json`） |
@@ -109,11 +109,13 @@ python main.py --port 8080         指定Web端口
 
 | 行为 | 技术 |
 |---|---|
-| C2 心跳回连 / Web C2 / DNS 隧道 | T1071 / T1071.001 / T1071.004 |
+| C2 心跳回连 / Web C2 / **DNS C2心跳**（固定周期域名查询） | T1071 / T1071.001 / T1071.004 |
+| DNS 隧道（长标签+熵 / 大TXT载荷 / 海量短子域） | T1071.004 |
 | DGA 域名探测（全量NXDOMAIN+标签熵过滤） | T1568.002 |
 | SMB/RDP/RPC/WinRM 横向与扫描（时间窗内） | T1021.002 / .001 / .003 / .006 |
-| 纵向端口扫描（单目标多端口） | T1046 |
-| 出站大流量外传 | T1041 |
+| 纵向端口扫描 / SYN半开扫描（高RST率） | T1046 |
+| 出站大流量外传 / 低速分片外传（跨会话聚合） | T1041 |
+| 非工作时间远程登录 | T1021.001 |
 | Run键/启动文件夹 / 计划任务 / 服务 / WMI订阅 / IFEO / SSP | T1547.001 / T1053.005 / T1543.003 / T1546.005 / T1546.012 / T1547.005 |
 | 口令爆破 / 新增账户 / 提权组变更 | T1110 / T1136.001 / T1098 |
 | 清审计日志 / 仿冒系统进程 / 隐藏PS执行 | T1070.001 / T1036 / T1059.001 |
@@ -133,10 +135,20 @@ python main.py --port 8080         指定Web端口
   "lateral_min_hosts": 10,       // 横向扫描主机数阈值
   "lateral_window_sec": 600,     // 横向/纵向扫描滑动时间窗(秒)
   "vertical_min_ports": 30,      // 纵向扫描: 单目标不同端口数阈值
-  "dns_tunnel_min_label": 28,    // DNS隧道: 最长子域长度
-  "dns_tunnel_min_entropy": 3.2, // DNS隧道: 子域熵
-  "dga_min_nxdomain": 12,        // DGA: 高熵NXDOMAIN域名个数阈值
-  "dga_min_entropy": 2.6         // DGA: 标签熵下限(排除手误/正常NXDOMAIN)
+  "dns_tunnel_min_label": 28,       // DNS隧道: 最长子域长度
+  "dns_tunnel_min_entropy": 3.2,    // DNS隧道: 子域熵
+  "dns_tunnel_max_txt": 180,        // DNS隧道: 单个TXT响应长度(载荷外传)
+  "dns_tunnel_min_subdoms": 40,     // 短标签隧道: 单基域唯一子域数阈值
+  "dns_beacon_min_packets": 12,     // DNS心跳: 同一域名最少查询次数
+  "dns_beacon_min_duration": 120,   // DNS心跳: 最短持续秒数
+  "agg_exfil_bytes": 52428800,      // 低速外传: 跨会话累计出站阈值(50MB)
+  "agg_exfil_min_flows": 5,         // 低速外传: 最少会话数
+  "scan_min_rst": 20,               // SYN扫描: 最少RST数
+  "scan_rst_ratio": 0.6,            // SYN扫描: RST占总包比例
+  "dga_min_nxdomain": 12,           // DGA: 高熵NXDOMAIN域名个数阈值
+  "dga_min_entropy": 2.6,           // DGA: 标签熵下限(排除手误/正常NXDOMAIN)
+  "off_hours_start": 0,             // 非工作时间起点(小时, 含)
+  "off_hours_end": 5                // 非工作时间终点(小时, 不含)
 },
 "whitelist_domains": [...],      // 白名单域名(不参与心跳/DNS告警)
 "beacon_port_blacklist": [53, 123, ...]
@@ -176,7 +188,7 @@ aptguard/
 python -m unittest discover -s tests -v
 ```
 
-19 例回归测试，覆盖：处置参数校验（IP/账户/WMI名）、处置脚本注入防护、检测模型（出站外传/时间窗横向/纵向扫描/DGA熵/心跳方向）、缓存失效、热路径增量统计。不依赖 Windows/Npcap，在任意平台可跑。
+29 例回归测试，覆盖：处置参数校验（IP/账户/WMI名）、处置脚本注入防护（bat/ps1）、检测模型（出站外传/低速分片/DNS心跳/短标签隧道/大TXT/时间窗横向/纵向/SYN扫描/DGA熵/非工作时间登录）、缓存失效、热路径增量统计。不依赖 Windows/Npcap，在任意平台可跑。
 
 ## 七、常见问题
 

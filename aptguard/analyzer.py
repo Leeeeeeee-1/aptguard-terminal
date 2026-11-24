@@ -171,9 +171,11 @@ def analyze(table, dns, config, iocs):
             continue
         vert_ports[rip].add(rport)
     min_ports = int(thr.get("vertical_min_ports", 30))
+    scanned_ips = set()  # 已报纵向扫描的目标, 供SYN扫描去重
     for rip, ports in vert_ports.items():
         if len(ports) < min_ports:
             continue
+        scanned_ips.add(rip)
         _tag_flow_keys = [f for f in flows
                           if (f.get("remote_ip") or f["dst_ip"]) == rip]
         for f in _tag_flow_keys:
@@ -185,6 +187,29 @@ def analyze(table, dns, config, iocs):
                       "端口数: %d (阈值 %d)" % (len(ports), min_ports),
                       "样例端口: %s" % ", ".join(str(p) for p in sorted(ports)[:15])],
             recommendation="确认是否为运维/监控探测; 若非授权, 排查扫描进程并封禁目标。",
+            actions=[_act("block_ip_out", "封禁扫描目标 %s" % rip, ip=rip)],
+            intel={"ips": [rip]}))
+
+    # SYN 半开扫描: 大量 RST 但端口数未达纵向阈值(否则上面已报),
+    # 补上 nmap -sS 这类"触端口即断"的扫描盲区。
+    rst_min = int(thr.get("scan_min_rst", 20))
+    rst_ratio = float(thr.get("scan_rst_ratio", 0.6))
+    for rip, ports in vert_ports.items():
+        if rip in scanned_ips:
+            continue
+        rel = [f for f in flows if (f.get("remote_ip") or f["dst_ip"]) == rip]
+        total_rst = sum(f["rst"] for f in rel)
+        total_pkts = sum(f["packets"] for f in rel)
+        if total_rst < rst_min or total_pkts <= 0 or total_rst / total_pkts < rst_ratio:
+            continue
+        findings.append(finding(
+            "medium", "疑似SYN半开扫描(高RST率)", "T1046",
+            description="到目标 %s 的会话 RST 占比 %.0f%%(%d/%d), 符合半开扫描特征" % (
+                rip, 100.0 * total_rst / total_pkts, total_rst, total_pkts),
+            evidence=["目标: %s, 涉及端口: %d" % (rip, len(ports)),
+                      "RST/总包: %d/%d (阈值 %d / 比例 %.0f%%)" % (
+                          total_rst, total_pkts, rst_min, rst_ratio * 100)],
+            recommendation="确认是否为运维探测; 若非授权, 排查扫描进程并封禁目标。",
             actions=[_act("block_ip_out", "封禁扫描目标 %s" % rip, ip=rip)],
             intel={"ips": [rip]}))
 
@@ -209,6 +234,45 @@ def analyze(table, dns, config, iocs):
                 actions=[_act("block_ip_out", "封禁外传目标 %s" % rip, ip=rip)],
                 intel={"ips": [rip], "domains": [host] if host else []}))
             _tag(f, "外传嫌疑")
+
+    # ------------------------------------------------ 低速分片外传(跨会话聚合)
+    # 旧规则只看单会话≥100MB; 攻击者把数据切成多段发往同一目标可完全绕过。
+    # 这里按目标聚合出站字节, 要求多会话+持续时间+非白名单域名, 降低误报。
+    agg_exfil = int(thr.get("agg_exfil_bytes", 52428800))
+    agg_min_flows = int(thr.get("agg_exfil_min_flows", 5))
+    agg_by_dst = defaultdict(lambda: {"out": 0, "flows": 0, "first": 0.0, "last": 0.0, "ports": set()})
+    for f in flows:
+        lip = f.get("local_ip")
+        rip = f.get("remote_ip") or f["dst_ip"]
+        if lip not in host_ips or not rip or rip in host_ips:
+            continue
+        out_bytes = f.get("bytes_out", 0)
+        if out_bytes <= 0:
+            continue
+        st = agg_by_dst[rip]
+        st["out"] += out_bytes
+        st["flows"] += 1
+        st["first"] = min(st["first"] or f["first"], f["first"])
+        st["last"] = max(st["last"], f["last"])
+        st["ports"].add(f.get("remote_port") or f["dst_port"])
+    for rip, st in agg_by_dst.items():
+        if st["out"] < agg_exfil or st["flows"] < agg_min_flows:
+            continue
+        host = dns.reverse(rip)
+        if domain_suffix_match(host, whitelist):
+            continue
+        findings.append(finding(
+            "high", "低速分片外传嫌疑(跨会话聚合)", "T1041",
+            description="到目标 %s 的 %d 条会话累计出站 %s, 呈分片低速外传特征" % (
+                rip, st["flows"], human_bytes(st["out"])),
+            evidence=["目标: %s (%s)" % (rip, host or "无域名"),
+                      "会话数: %d, 累计出站: %s" % (st["flows"], human_bytes(st["out"])),
+                      "持续: %.0f 秒, 端口: %s" % (
+                          st["last"] - st["first"],
+                          ", ".join(str(p) for p in sorted(st["ports"])[:8]))],
+            recommendation="确认是否为备份/网盘业务; 若非授权, 沿该目标的会话回溯泄露数据范围。",
+            actions=[_act("block_ip_out", "封禁分片外传目标 %s" % rip, ip=rip)],
+            intel={"ips": [rip], "domains": [host] if host else []}))
 
     # ------------------------------------------------ DNS 异常(隧道/DGA)
     findings.extend(dns_findings(dns, config, whitelist))
@@ -241,12 +305,20 @@ def dns_findings(dns, config, whitelist):
     dga_min = int(thr.get("dga_min_nxdomain", 12))
     dga_min_ent = float(thr.get("dga_min_entropy", 2.6))
 
+    txt_max = int(thr.get("dns_tunnel_max_txt", 180))
+    subdom_min = int(thr.get("dns_tunnel_min_subdoms", 40))
+    all_recs = dns.stats(limit=20000)  # 一次快照, 供隧道/子域/大TXT共用
+    by_base = defaultdict(list)
+    for rec in all_recs:
+        by_base[rec["base"]].append(rec)
     tunnel = {}  # base -> 聚合信息
-    for rec in dns.stats(limit=20000):
+    for rec in all_recs:
         if domain_suffix_match(rec["name"], whitelist):
             continue
-        is_tunnel = (rec["max_label_len"] >= min_label
-                     and rec["max_entropy"] >= min_ent)
+        # 隧道信号: (a)长且高熵标签  (b)单个大TXT响应(载荷外传)
+        is_tunnel = ((rec["max_label_len"] >= min_label
+                      and rec["max_entropy"] >= min_ent)
+                     or rec.get("max_txt_len", 0) >= txt_max)
         txt_cnt = rec["types"].get("TXT", 0)
         if is_tunnel and (txt_cnt > 0 or rec["count"] >= 20):
             st = tunnel.setdefault(rec["base"], {
@@ -260,6 +332,50 @@ def dns_findings(dns, config, whitelist):
             st["max_ent"] = max(st["max_ent"], rec["max_entropy"])
             if rec["txt"] and not st["txt"]:
                 st["txt"] = rec["txt"][0][:120]
+
+    # 短标签DNS隧道: 单基域下唯一子域数异常多(如 dnscat2/iodine 短名模式),
+    # 但每个标签都不长, 旧规则会漏报。要求全是随机子域且有一定请求量以降误报。
+    for base, recs in by_base.items():
+        names = [r["name"] for r in recs if r["name"] != base]
+        if len(names) < subdom_min or domain_suffix_match(base, whitelist):
+            continue
+        avg_ent = sum(r["max_entropy"] for r in recs) / max(1, len(recs))
+        if avg_ent < 2.0:  # 子域需有一定随机性, 排除 cdn/北极星等正常多子域
+            continue
+        findings.append(finding(
+            "medium", "疑似短标签DNS隧道(海量唯一子域)", "T1071.004",
+            description="基域 %s 下出现 %d 个唯一随机子域(平均熵%.2f), 符合DNS隧道短名模式" % (
+                base, len(names), avg_ent),
+            evidence=["唯一子域数: %d (阈值 %d)" % (len(names), subdom_min),
+                      "样例: %s" % ", ".join(names[:5])],
+            recommendation="核对该基域是否为CDN/公共服务; 若非, 排查发起解析的进程(典型DNS数据通道)。",
+            intel={"domains": [base]}))
+
+    # DNS 心跳: 固定周期查询同一域名(Cobalt Strike DNS Beacon 等),
+    # 旧规则只靠长标签/高熵, 短域名 DNS C2 完全漏报。
+    beacon_min = int(thr.get("dns_beacon_min_packets", 12))
+    beacon_min_dur = float(thr.get("dns_beacon_min_duration", 120))
+    beacon_max_cv = float(thr.get("beacon_max_cv", 0.5))
+    for rec in dns.dns_beacon_candidates(min_packets=beacon_min):
+        if domain_suffix_match(rec["name"], whitelist):
+            continue
+        ts = sorted(set(rec["ts"]))
+        if len(ts) < beacon_min:
+            continue
+        mean, cv, n = _flow_interval_stats(ts)
+        if cv > beacon_max_cv or mean <= 0:
+            continue
+        if ts[-1] - ts[0] < beacon_min_dur:
+            continue
+        findings.append(finding(
+            "high", "疑似DNS C2心跳(固定周期域名查询)", "T1071.004",
+            description="域名 %s 以高度规律的间隔被查询(周期%.1fs/抖动%.2f), 符合DNS Beacon特征" % (
+                rec["name"], mean, cv),
+            evidence=["域名: %s" % rec["name"],
+                      "查询次数: %d, 持续 %.0f 秒" % (len(ts), ts[-1] - ts[0]),
+                      "周期: 平均 %.1f 秒, 抖动(CV) %.2f" % (mean, cv)],
+            recommendation="确认是否为监控/健康检查; 若非, 定位发起解析的进程并封禁该域名。",
+            intel={"domains": [rec["name"]]}))
 
     # DGA: 全量 NXDOMAIN 记录(不受count排序截断), 且要求标签熵够高以排除手误/正常NXDOMAIN
     dga = {"count": 0, "nxdomain": 0, "names": [], "tlds": set()}

@@ -23,6 +23,16 @@
     "dga_min_entropy": 2.6,
     "dns_tunnel_min_label": 28,
     "dns_tunnel_min_entropy": 3.2,
+    "dns_tunnel_max_txt": 180,
+    "dns_tunnel_min_subdoms": 40,
+    "dns_beacon_min_packets": 12,
+    "dns_beacon_min_duration": 120,
+    "agg_exfil_bytes": 52428800,
+    "agg_exfil_min_flows": 5,
+    "scan_min_rst": 20,
+    "scan_rst_ratio": 0.6,
+    "off_hours_start": 0,
+    "off_hours_end": 5,
     "top_nodes": 300
   },
   "collect": {
