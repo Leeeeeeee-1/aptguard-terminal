@@ -60,17 +60,43 @@ def _hidden_window_kwargs():
 
 
 def decode_smart(data):
-    """智能解码命令输出(中文Windows多为GBK, 新系统为UTF-8)"""
+    """智能解码命令输出/Windows文本: 支持BOM(UTF-8/UTF-16)与中文Windows GBK。"""
     if isinstance(data, str):
         return data
     if not data:
         return ""
+    # BOM优先, 避免UTF-8错误地把UTF-16 NUL字节当正常字符
+    if data.startswith(b"\xef\xbb\xbf"):
+        return data.decode("utf-8-sig", "replace")
+    if data.startswith(b"\xff\xfe") or data.startswith(b"\xfe\xff"):
+        return data.decode("utf-16", "replace")
+    # 无BOM UTF-16启发式: 前128字节含大量NUL
+    head = data[:128]
+    if head and head.count(b"\x00") >= max(4, len(head) // 4):
+        # 根据NUL落在偶数/奇数字节判断大小端(ASCII字符在UTF-16中必有一个00字节)
+        even_zero = sum(1 for i in range(0, len(head), 2) if head[i] == 0)
+        odd_zero = sum(1 for i in range(1, len(head), 2) if head[i] == 0)
+        order = ("utf-16-be", "utf-16-le") if even_zero > odd_zero else ("utf-16-le", "utf-16-be")
+        for enc in order:
+            try:
+                text = data.decode(enc)
+                bad = (text.count("\x00") + text.count("\ufffd")) / max(1, len(text))
+                if bad < 0.1:
+                    return text
+            except UnicodeDecodeError:
+                pass
     for enc in ("utf-8", "gbk", "cp437"):
         try:
             return data.decode(enc)
         except (UnicodeDecodeError, LookupError):
             pass
     return data.decode("utf-8", "replace")
+
+
+def read_text_smart(path):
+    """按BOM/GBK/UTF-8智能读取文本文件(如Windows hosts)。"""
+    with open(path, "rb") as fh:
+        return decode_smart(fh.read())
 
 
 def run_cmd(cmd, timeout=30):

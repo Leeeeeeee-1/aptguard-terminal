@@ -4,7 +4,7 @@ import json
 import os
 import re
 
-from ..util import IS_WINDOWS, run_cmd, run_ps
+from ..util import IS_WINDOWS, run_cmd, run_ps, read_text_smart
 
 HOSTS_SUSPICIOUS_TOKENS = (
     "360", "huorong", "kingsoft", "kaspersky", "symantec", "mcafee",
@@ -92,23 +92,20 @@ def wmi_subscriptions():
     return out
 
 
-def hosts_file():
-    path = r"C:\Windows\System32\drivers\etc\hosts"
-    if not IS_WINDOWS:
-        path = "/etc/hosts"
-    out = {"path": path, "entries": [], "suspicious": []}
+def hosts_file(path=None):
+    path = path or (r"C:\Windows\System32\drivers\etc\hosts" if IS_WINDOWS else "/etc/hosts")
+    out = {"path": str(path), "entries": [], "suspicious": []}
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line or line.startswith("#"):
-                    continue
-                out["entries"].append(line)
-                low = line.lower()
-                for tok in HOSTS_SUSPICIOUS_TOKENS:
-                    if tok in low:
-                        out["suspicious"].append(line)
-                        break
+        for line in read_text_smart(path).splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            out["entries"].append(line)
+            low = line.lower()
+            for tok in HOSTS_SUSPICIOUS_TOKENS:
+                if tok in low:
+                    out["suspicious"].append(line)
+                    break
     except Exception as e:
         out["error"] = str(e)
     return out

@@ -625,6 +625,43 @@ class TestIntelAndCorrelation(unittest.TestCase):
         self.assertIn("score", chains[0])
 
 
+class TestEncoding(unittest.TestCase):
+    def test_decode_smart_bom_and_gbk(self):
+        text = "中文测试 ABC"
+        self.assertEqual(util.decode_smart(text.encode("utf-8-sig")), text)
+        self.assertEqual(util.decode_smart(text.encode("utf-16")), text)
+        self.assertEqual(util.decode_smart(text.encode("utf-16-be")), text)
+        self.assertEqual(util.decode_smart(text.encode("gbk")), text)
+
+    def test_hosts_file_encodings(self):
+        from aptguard.collectors import startup
+        text = "127.0.0.1 localhost\r\n1.2.3.4 www.microsoft.com\r\n"
+        for enc in ("utf-8", "gbk", "utf-16"):
+            p = Path(tempfile.mkdtemp()) / "hosts"
+            p.write_bytes(text.encode(enc))
+            out = startup.hosts_file(path=p)
+            self.assertTrue(any("www.microsoft.com" in x for x in out["suspicious"]))
+
+    def test_feed_gbk_plain(self):
+        from aptguard import intel_feed
+        p = Path(tempfile.mkdtemp()) / "feed.txt"
+        p.write_bytes("1.2.3.4\nevil.example.com\n".encode("gbk"))
+        parsed, fmt = intel_feed.load_feed(str(p))
+        self.assertEqual(fmt, "plain")
+        self.assertEqual(parsed["ips"][0]["value"], "1.2.3.4")
+        self.assertEqual(parsed["domains"][0]["value"], "evil.example.com")
+
+    def test_windows_script_encodings(self):
+        root = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        for p in root.glob("*.bat"):
+            b = p.read_bytes()
+            self.assertEqual(b.count(b"\r\n"), b.count(b"\n"), p.name)
+            b.decode("gbk")
+        b = (root / "installer.iss").read_bytes()
+        self.assertTrue(b.startswith(b"\xef\xbb\xbf"))
+        self.assertEqual(b.count(b"\r\n"), b.count(b"\n"))
+
+
 class TestIncidentHardening(unittest.TestCase):
     def test_flow_sample_budget(self):
         try:

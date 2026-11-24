@@ -241,7 +241,7 @@ aptguard/
 python -m unittest discover -s tests -v
 ```
 
-60 例回归测试，覆盖：处置参数校验与脚本注入防护、检测模型与误报/漏报修复、规则去重、家族评分与抗污染、IOC 元信息/过期/数量上限/索引、feed 解析与 demo 隔离、情报隐私与 POST+CSRF、内置/本地情报富化、攻击链、并行采集与快扫、流量/DNS 样本预算、应急报告导出、安全响应头、非回环访问 token、原子写与审计限长。不依赖 Windows/Npcap，在任意平台可跑。
+64 例回归测试，覆盖：处置参数校验与脚本注入防护、检测模型与误报/漏报修复、规则去重、家族评分与抗污染、IOC 元信息/过期/数量上限/索引、feed 解析与 demo 隔离、情报隐私与 POST+CSRF、内置/本地情报富化、攻击链、并行采集与快扫、流量/DNS 样本预算、应急报告导出、安全响应头、非回环访问 token、原子写与审计限长、Windows 文本/脚本编码（GBK/UTF-8/UTF-16 BOM、CRLF）。不依赖 Windows/Npcap，在任意平台可跑。
 
 ## 七、常见问题
 
@@ -287,3 +287,4 @@ build.bat
 - pcap/feed/JSON 上传有大小上限；IOC 数量与单值长度受限；审计参数限长并原子写入。
 - 隔离目录/文件在 Windows 上移除继承权限，仅 Administrators/SYSTEM 可访问，防止“.quar”恶意 PE 仍被执行。
 - `config.json` / `iocs.json` / `data/` / `captures/` 均不入库；分发包使用净化模板。
+- 编码规范：Python/JSON/Web 为 UTF-8；BAT 为 GBK+CRLF；Inno Setup 为 UTF-8 BOM+CRLF。Windows 命令输出与 hosts 支持 UTF-8/UTF-16 BOM 和 GBK 智能解码。

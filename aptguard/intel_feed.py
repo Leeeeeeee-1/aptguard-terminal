@@ -15,7 +15,7 @@ import os
 import re
 import time
 
-from .util import load_json
+from .util import decode_smart
 
 IPV4 = re.compile(r"^(\d{1,3}\.){3}\d{1,3}$")
 DOMAIN = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?"
@@ -167,10 +167,11 @@ def load_feed(path, fmt="auto"):
     """从文件读取并解析。fmt='auto' 按扩展名/内容嗅探。"""
     if os.path.getsize(path) > MAX_FEED_BYTES:
         raise ValueError("feed超过10MB上限")
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        raw = fh.read(MAX_FEED_BYTES + 1)
-    if len(raw) > MAX_FEED_BYTES:
+    with open(path, "rb") as fh:
+        raw_bytes = fh.read(MAX_FEED_BYTES + 1)
+    if len(raw_bytes) > MAX_FEED_BYTES:
         raise ValueError("feed超过10MB上限")
+    raw = decode_smart(raw_bytes)
     if fmt == "auto":
         low = path.lower()
         if low.endswith((".csv", ".txt")):

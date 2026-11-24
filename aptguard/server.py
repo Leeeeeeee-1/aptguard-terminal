@@ -12,7 +12,7 @@ from werkzeug.utils import secure_filename
 from . import __version__
 from .analyzer import analyze as analyze_network, build_topology, attack_summary
 from .threat import analyze_system, risk_summary, generate_response_script, SEV_ORDER
-from .util import now_ts, fmt_ts, is_admin
+from .util import now_ts, fmt_ts, is_admin, decode_smart
 from .config import WEB_DIR, CAPTURES_DIR, DATA_DIR
 from .collectors.system import collect_all, host_info
 from . import family_db, intel
@@ -437,7 +437,7 @@ def create_app(state):
         raw_bytes = fh.read(MAX_FEED + 1)
         if len(raw_bytes) > MAX_FEED:
             return _json({"ok": False, "msg": "feed超过10MB上限"}, 413)
-        raw = raw_bytes.decode("utf-8", "replace")
+        raw = decode_smart(raw_bytes)
         fmt = request.form.get("format") or "auto"
         try:
             parsed = intel_feed.parse(raw, fmt)
