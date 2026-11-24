@@ -145,6 +145,8 @@ python main.py --port 8080         指定Web端口
   "dns_tunnel_min_entropy": 3.2,    // DNS隧道: 子域熵
   "dns_tunnel_max_txt": 180,        // DNS隧道: 单个TXT响应长度(载荷外传)
   "dns_tunnel_min_subdoms": 40,     // 短标签隧道: 单基域唯一子域数阈值
+  "dns_tunnel_subdom_ratio": 0.6,   // 短标签隧道: 随机标签子域占比(降CDN误报)
+  "agg_exfil_min_span": 60,         // 低速外传: 最短持续秒数(排除瞬时突发上传)
   "dns_beacon_min_packets": 12,     // DNS心跳: 同一域名最少查询次数
   "dns_beacon_min_duration": 120,   // DNS心跳: 最短持续秒数
   "agg_exfil_bytes": 52428800,      // 低速外传: 跨会话累计出站阈值(50MB)
@@ -213,7 +215,7 @@ aptguard/
 python -m unittest discover -s tests -v
 ```
 
-41 例回归测试，覆盖：处置参数校验（IP/账户/WMI名）、处置脚本注入防护（bat/ps1）、检测模型（出站外传/低速分片/DNS心跳/短标签隧道/大TXT/时间窗横向/纵向/SYN扫描/DGA熵/非工作时间登录）、规则交叉去重、家族评分与抗污染、IOC元信息/过期、feed解析与demo隔离、情报隐私拦截、内置轻量富化、攻击链关联、并行采集与快扫模式、缓存失效、热路径统计。不依赖 Windows/Npcap，在任意平台可跑。
+44 例回归测试，覆盖：处置参数校验（IP/账户/WMI名）、处置脚本注入防护（bat/ps1）、检测模型（出站外传/低速分片/DNS心跳/短标签隧道/大TXT/时间窗横向/纵向/SYN扫描/DGA熵/非工作时间登录）、误报抑制（快速DNS轮询/CDN短子域/瞬时突发上传）、规则交叉去重、家族评分与抗污染、IOC元信息/过期、feed解析与demo隔离、情报隐私拦截、内置轻量富化、攻击链关联、并行采集与快扫模式、缓存失效、热路径统计。不依赖 Windows/Npcap，在任意平台可跑。
 
 ## 七、常见问题
 

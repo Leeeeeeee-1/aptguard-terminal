@@ -44,10 +44,12 @@ DEFAULT_CONFIG = {
         "dns_tunnel_min_entropy": 3.2,  # 隧道判定: 标签熵
         "dns_tunnel_max_txt": 180,  # 隧道判定: 单个TXT响应长度(载荷外传)
         "dns_tunnel_min_subdoms": 40,  # 短标签隧道: 单基域唯一子域数阈值
+        "dns_tunnel_subdom_ratio": 0.6,  # 短标签隧道: 高熵长标签子域占比阈值(降CDN误报)
         "dns_beacon_min_packets": 12,  # DNS心跳: 同一域名最少查询次数
         "dns_beacon_min_duration": 120,  # DNS心跳: 最短持续秒数
         "agg_exfil_bytes": 52428800,    # 低速外传: 跨会话累计出站阈值(50MB)
         "agg_exfil_min_flows": 5,       # 低速外传: 最少会话数
+        "agg_exfil_min_span": 60,       # 低速外传: 最短持续秒数(排除瞬时突发上传)
         "scan_min_rst": 20,             # SYN扫描: 最少RST数
         "scan_rst_ratio": 0.6,          # SYN扫描: RST占总包比例
         "off_hours_start": 0,           # 非工作时间起点(小时, 含)

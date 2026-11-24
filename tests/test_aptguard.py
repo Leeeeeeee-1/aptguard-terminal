@@ -343,6 +343,57 @@ class TestNewRules(unittest.TestCase):
         self.assertFalse(any("非工作时间RDP登录" in f["title"] for f in fs2))
 
 
+class TestFalsePositiveFixes(unittest.TestCase):
+    def test_dns_fast_poll_not_beacon(self):
+        cfg = new_config()
+        dns = DnsTracker()
+        ts = [NOW + i * 2 for i in range(150)]  # 2s周期(低于beacon_min_interval=5)
+        dns.domains["ping.example.org"] = {
+            "name": "ping.example.org", "base": "example.org", "count": 150,
+            "nxdomain": 0, "types": {}, "ips": set(), "txt": [],
+            "first": ts[0], "last": ts[-1], "max_label_len": 4,
+            "max_entropy": 2.0, "ts": deque(ts), "max_txt_len": 0}
+        fs = analyzer.dns_findings(dns, cfg, [])
+        self.assertFalse(any("DNS C2心跳" in f["title"] for f in fs))
+        # 合法周期(60s)仍应报
+        dns.domains["c2.example.org"] = dict(
+            dns.domains["ping.example.org"],
+            name="c2.example.org", ts=deque([NOW + i * 60 for i in range(150)]))
+        fs2 = analyzer.dns_findings(dns, cfg, [])
+        self.assertTrue(any("DNS C2心跳" in f["title"] for f in fs2))
+
+    def test_cdn_short_subdomains_not_tunnel(self):
+        cfg = new_config()
+        dns = DnsTracker()
+        for i in range(50):
+            lab = "img%d" % i  # 短标签(长度3-5), 典型CDN对象名
+            n = lab + ".cdn.example.net"
+            dns.domains[n] = {
+                "name": n, "base": "example.net", "count": 2, "nxdomain": 0,
+                "types": {}, "ips": set(), "txt": [], "first": NOW, "last": NOW,
+                "max_label_len": len(lab), "max_entropy": util.entropy(lab),
+                "ts": deque([NOW]), "max_txt_len": 0}
+        fs = analyzer.dns_findings(dns, cfg, [])
+        self.assertFalse(any("短标签" in f["title"] for f in fs))
+
+    def test_burst_upload_not_low_and_slow(self):
+        cfg = new_config()
+        t = new_table()
+        # 10个会话瞬时并发(同一秒)到同目标, 累计80MB -> 不是低速分片, 不报
+        for i in range(10):
+            make_flow(t, HOST, "9.9.9.9", 50000 + i, 443,
+                      nbytes=8 * 1024 * 1024, out=8 * 1024 * 1024, last=NOW)
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        self.assertFalse(any("低速分片外传" in f["title"] for f in fs))
+        # 同样字节分散在300秒 -> 应报
+        t2 = new_table()
+        for i in range(10):
+            make_flow(t2, HOST, "9.9.9.9", 50000 + i, 443,
+                      nbytes=8 * 1024 * 1024, out=8 * 1024 * 1024, last=NOW + i * 30)
+        fs2 = analyzer.analyze(t2, DnsTracker(), cfg, cfg.iocs())
+        self.assertTrue(any("低速分片外传" in f["title"] for f in fs2))
+
+
 class TestCrossModule(unittest.TestCase):
     def test_family_generic_ttp_not_noise(self):
         from aptguard import family_db

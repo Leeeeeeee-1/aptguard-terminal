@@ -244,11 +244,15 @@ def analyze(table, dns, config, iocs):
     # 这里按目标聚合出站字节, 要求多会话+持续时间+非白名单域名, 降低误报。
     agg_exfil = int(thr.get("agg_exfil_bytes", 52428800))
     agg_min_flows = int(thr.get("agg_exfil_min_flows", 5))
+    # 时间窗: 与扫描规则共用, 避免离线长pcap把无关会话累加
+    agg_min_span = float(thr.get("agg_exfil_min_span", 60))  # 最短跨度(秒), 排除瞬时突发上传
     agg_by_dst = defaultdict(lambda: {"out": 0, "flows": 0, "first": 0.0, "last": 0.0, "ports": set()})
     for f in flows:
         lip = f.get("local_ip")
         rip = f.get("remote_ip") or f["dst_ip"]
         if lip not in host_ips or not rip or rip in host_ips:
+            continue
+        if f["last"] < t_ref - window:  # 只看窗口内会话
             continue
         out_bytes = f.get("bytes_out", 0)
         if out_bytes <= 0:
@@ -261,6 +265,9 @@ def analyze(table, dns, config, iocs):
         st["ports"].add(f.get("remote_port") or f["dst_port"])
     for rip, st in agg_by_dst.items():
         if st["out"] < agg_exfil or st["flows"] < agg_min_flows:
+            continue
+        # 瞬时突发(如大文件分块并发上传)不算"低速分片", 要求跨时间持续
+        if st["last"] - st["first"] < agg_min_span:
             continue
         if rip in big_exfil_ips:  # 已报单会话大流量, 不重复刷分片告警
             continue
@@ -345,21 +352,30 @@ def dns_findings(dns, config, whitelist):
             if rec["txt"] and not st["txt"]:
                 st["txt"] = rec["txt"][0][:120]
 
-    # 短标签DNS隧道: 单基域下唯一子域数异常多(如 dnscat2/iodine 短名模式),
-    # 但每个标签都不长, 旧规则会漏报。要求全是随机子域且有一定请求量以降误报。
+    # 短标签DNS隧道: 单基域下唯一子域数异常多(如 dnscat2/iodine 短名模式)。
+    # 旧规则用"平均熵"会把 CDN 的 img0..img49 之类正常短子域误判(实测误报)。
+    # 改为: 统计"长且高熵"的子域占比, 需达阈值才告警——正常短子域标签长度不够,
+    # 直接被排除; 真隧道的随机标签既长又高熵。
+    subdom_ratio = float(thr.get("dns_tunnel_subdom_ratio", 0.6))
     for base, recs in by_base.items():
         names = [r["name"] for r in recs if r["name"] != base]
         if len(names) < subdom_min or domain_suffix_match(base, whitelist):
             continue
-        avg_ent = sum(r["max_entropy"] for r in recs) / max(1, len(recs))
-        if avg_ent < 2.0:  # 子域需有一定随机性, 排除 cdn/北极星等正常多子域
+        # 高熵标签子域: 标签长度≥8(排除img0等3-5字符正常短名)且熵≥2.3。
+        # 注意8字符随机标签熵上限仅log2(8)=3.0, 阈值过高(如2.8)会漏报。
+        long_random = [r for r in recs
+                       if r["max_label_len"] >= 8 and r["max_entropy"] >= 2.3]
+        ratio = len(long_random) / max(1, len(recs))
+        if ratio < subdom_ratio:
             continue
+        avg_ent = sum(r["max_entropy"] for r in long_random) / max(1, len(long_random))
         findings.append(finding(
             "medium", "疑似短标签DNS隧道(海量唯一子域)", "T1071.004",
-            description="基域 %s 下出现 %d 个唯一随机子域(平均熵%.2f), 符合DNS隧道短名模式" % (
-                base, len(names), avg_ent),
-            evidence=["唯一子域数: %d (阈值 %d)" % (len(names), subdom_min),
-                      "样例: %s" % ", ".join(names[:5])],
+            description="基域 %s 下 %d 个子域中 %.0f%% 为随机标签(熵%.2f), 符合DNS隧道短名模式" % (
+                base, len(names), ratio * 100, avg_ent),
+            evidence=["唯一子域数: %d (阈值 %d), 随机标签占比 %.0f%%" % (
+                          len(names), subdom_min, ratio * 100),
+                      "样例: %s" % ", ".join(r["name"] for r in long_random[:5])],
             recommendation="核对该基域是否为CDN/公共服务; 若非, 排查发起解析的进程(典型DNS数据通道)。",
             intel={"domains": [base]}))
 
@@ -368,6 +384,8 @@ def dns_findings(dns, config, whitelist):
     beacon_min = int(thr.get("dns_beacon_min_packets", 12))
     beacon_min_dur = float(thr.get("dns_beacon_min_duration", 120))
     beacon_max_cv = float(thr.get("beacon_max_cv", 0.5))
+    # 最小周期: 与网络心跳共用。2秒级周期多为监控/健康检查轮询, 非C2。
+    beacon_min_interval = float(thr.get("beacon_min_interval", 5))
     for rec in dns.dns_beacon_candidates(min_packets=beacon_min):
         if domain_suffix_match(rec["name"], whitelist):
             continue
@@ -375,7 +393,7 @@ def dns_findings(dns, config, whitelist):
         if len(ts) < beacon_min:
             continue
         mean, cv, n = _flow_interval_stats(ts)
-        if cv > beacon_max_cv or mean <= 0:
+        if cv > beacon_max_cv or not (beacon_min_interval <= mean <= float(thr.get("beacon_max_interval", 900))):
             continue
         if ts[-1] - ts[0] < beacon_min_dur:
             continue
