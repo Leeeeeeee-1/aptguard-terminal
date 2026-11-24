@@ -82,10 +82,12 @@ def analyze(table, dns, config, iocs):
         rport = f.get("remote_port") or f["dst_port"]
         if not rip or rip in host_ips:
             continue  # 只看出站/目的为远端
-        groups[(f["proto"], rip, rport)].append(f)
+        # 按进程分组: 多进程同时连同一目标时, 混合时间戳会拉高CV导致漏报。
+        # 进程归属用进程名(PID可能变), 无归属时归到空组仍聚合。
+        groups[(f["proto"], rip, rport, f.get("process") or "")].append(f)
 
     min_dur = float(thr.get("beacon_min_duration", 60))
-    for (proto, dip, dport), fs in groups.items():
+    for (proto, dip, dport, _proc), fs in groups.items():
         if proto not in ("TCP", "UDP"):
             continue
         if dport in beacon_ports_black or is_multicast_or_broadcast(dip):
@@ -215,12 +217,14 @@ def analyze(table, dns, config, iocs):
 
     # ------------------------------------------------ 数据外传(仅统计出站字节)
     exfil_min = int(thr.get("exfil_bytes", 104857600))
+    big_exfil_ips = set()  # 已报单会话大流量的目标, 供低速外传去重
     for f in flows:
         lip = f.get("local_ip")
         rip = f.get("remote_ip") or f["dst_ip"]
         rport = f.get("remote_port") or f["dst_port"]
         out_bytes = f.get("bytes_out", 0)
         if lip in host_ips and rip and out_bytes >= exfil_min:
+            big_exfil_ips.add(rip)
             host = dns.reverse(rip)
             findings.append(finding(
                 "high", "单会话大流量外传嫌疑", "T1041",
@@ -257,6 +261,8 @@ def analyze(table, dns, config, iocs):
         st["ports"].add(f.get("remote_port") or f["dst_port"])
     for rip, st in agg_by_dst.items():
         if st["out"] < agg_exfil or st["flows"] < agg_min_flows:
+            continue
+        if rip in big_exfil_ips:  # 已报单会话大流量, 不重复刷分片告警
             continue
         host = dns.reverse(rip)
         if domain_suffix_match(host, whitelist):

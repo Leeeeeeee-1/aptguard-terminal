@@ -343,6 +343,53 @@ class TestNewRules(unittest.TestCase):
         self.assertFalse(any("非工作时间RDP登录" in f["title"] for f in fs2))
 
 
+class TestCrossModule(unittest.TestCase):
+    def test_family_generic_ttp_not_noise(self):
+        from aptguard import family_db
+        # 通用TTP(T1071.001被24家族共用)不应单独触发家族关联
+        f = {"id": "x", "title": "t", "description": "", "evidence": ["目标: 1.2.3.4"],
+             "attack": {"id": "T1071.001"}, "severity": "high", "commands": []}
+        self.assertNotIn("x", family_db.match_families([f]))
+        # 专属特征词仍应命中
+        f2 = dict(f, description="检测到 mimilib 加载")
+        self.assertIn("x", family_db.match_families([f2]))
+
+    def test_family_commands_pollution_blocked(self):
+        from aptguard import family_db
+        # commands 含攻击者可控数据, 埋关键词不得污染关联
+        f = {"id": "pollute", "title": "普通告警", "description": "无特征",
+             "evidence": ["目标: 1.1.1.1"], "attack": {"id": ""},
+             "severity": "high", "commands": ["cobalt strike gh0st apt28"]}
+        self.assertNotIn("pollute", family_db.match_families([f]))
+
+    def test_exfil_dedup_single_vs_aggregate(self):
+        cfg = new_config()
+        t = new_table()
+        # 同一目标: 1条大会话 + 6条小会话聚合也超阈值 -> 只报单会话大流量, 不重复
+        make_flow(t, HOST, "9.9.9.9", 50000, 443, nbytes=200 * 1024 * 1024,
+                  out=200 * 1024 * 1024, last=NOW)
+        for i in range(6):
+            make_flow(t, HOST, "9.9.9.9", 51000 + i, 443,
+                      nbytes=10 * 1024 * 1024, out=10 * 1024 * 1024, last=NOW + i * 30)
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        titles = [f["title"] for f in fs]
+        self.assertEqual(sum("外传" in x for x in titles), 1)
+
+    def test_beacon_separates_by_process(self):
+        cfg = new_config()
+        t = new_table()
+        # 两个进程连同一目标: 一个规律心跳, 一个随机下载。
+        # 混合时间戳会拉高CV漏报; 分组后应仍检出心跳
+        hb = [NOW + i * 30 for i in range(15)]
+        make_flow(t, HOST, "7.7.7.7", 50000, 443, last=hb[-1], ts=hb, ts_src=hb, process="beacon.exe")
+        import random
+        rng = random.Random(5)
+        ts_b = sorted(NOW + rng.randint(0, 450) for _ in range(15))
+        make_flow(t, HOST, "7.7.7.7", 50001, 443, last=ts_b[-1], ts=ts_b, ts_src=ts_b, process="browser.exe")
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        self.assertTrue(any("C2回连" in f["title"] for f in fs))
+
+
 class TestHotPath(unittest.TestCase):
     def setUp(self):
         try:

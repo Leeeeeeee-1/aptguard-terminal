@@ -204,37 +204,60 @@ CATEGORY_COLORS = {
 }
 
 
+def _ttp_rarity():
+    """统计每个TTP被多少家族共享。共享越广区分度越低(T1071.001被24/27家族使用),
+    单靠这类通用技术关联会产生大量无意义命中。"""
+    counts = {}
+    for fam in FAMILY_DB:
+        for tid in set(fam.get("ttps", [])):
+            counts[tid] = counts.get(tid, 0) + 1
+    return counts
+
+
+_TTP_RARITY = _ttp_rarity()
+_TTP_MAX_COMMON = 6  # 被超过6个家族使用的TTP视为通用技术, 不单独作为关联依据
+
+
 def match_families(findings):
-    """把家族库与告警做关联, 返回 {finding_id: [{id,name,category,reason}]}"""
+    """把家族库与告警做关联, 返回 {finding_id: [{id,name,category,reason}]}。
+    关联强度: 专属特征词/进程名 > 专属TTP > 常见端口。
+    commands 不纳入关联证据——其中插值了攻击者可控的取证数据(注册表值名/命令行),
+    攻击者可埋关键词误导关联; 通用TTP也不单独命中以降噪。"""
     result = {}
     for f in findings:
+        # 关联证据只用研判器生成的描述/标题/证据, 排除攻击者可控的 commands
         hay = " ".join([f.get("title", ""), f.get("description", ""),
-                        " ".join(f.get("evidence") or []),
-                        " ".join(c for c in f.get("commands") or [])]).lower()
+                        " ".join(f.get("evidence") or [])]).lower()
         attack_ids = {f.get("attack", {}).get("id", "")}
-        hits = []
+        scored = []
         for fam in FAMILY_DB:
-            reason = ""
+            score, reason = 0, ""
+            # 1) 特征词/进程名(最高置信)
             for kw in fam.get("keywords", []) + fam.get("process_hints", []):
                 if kw and kw.lower() in hay:
-                    reason = "特征词 %s" % kw
+                    score, reason = 5, "特征词 %s" % kw
                     break
-            if not reason:
+            # 2) 专属TTP(稀缺技术), 通用TTP不单独命中
+            if not reason and f.get("severity") in ("critical", "high"):
                 for tid in fam.get("ttps", []):
-                    if tid in attack_ids and f.get("severity") in ("critical", "high"):
-                        reason = "同源技术 %s" % tid
+                    if tid in attack_ids and _TTP_RARITY.get(tid, 0) <= _TTP_MAX_COMMON:
+                        score, reason = 3, "专属技术 %s" % tid
                         break
-            if not reason:
-                fam_ports = fam.get("ports") or []
-                for p in fam_ports:
+            # 3) 常见端口(弱信号, 且需高危害告警)
+            if not reason and f.get("severity") in ("critical", "high"):
+                for p in fam.get("ports") or []:
                     if re.search(r"[:：端口]%d\b" % p, hay) or ":%d " % p in hay:
-                        reason = "常见端口 %d" % p
+                        score, reason = 1, "常见端口 %d" % p
                         break
             if reason:
-                hits.append({"id": fam["id"], "name": fam["name"],
-                             "category": fam["category"], "reason": reason})
-        if hits:
-            result[f["id"]] = hits[:3]
+                scored.append((score, fam, reason))
+        # 按置信度排序, 同分按家族名稳定排序, 最多保留3个
+        scored.sort(key=lambda x: (-x[0], x[1]["id"]))
+        if scored:
+            result[f["id"]] = [
+                {"id": fam["id"], "name": fam["name"],
+                 "category": fam["category"], "reason": reason}
+                for _, fam, reason in scored[:3]]
     return result
 
 
