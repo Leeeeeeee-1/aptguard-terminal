@@ -10,7 +10,7 @@ import threading
 import time
 
 from .config import DATA_DIR
-from .util import IS_WINDOWS, run_cmd, run_ps, fmt_ts, now_ts, parse_command_path
+from .util import IS_WINDOWS, run_cmd, run_ps, fmt_ts, now_ts, parse_command_path, atomic_write_text
 
 QUAR_DIR = os.path.join(os.environ.get("SystemDrive", "C:"), "APTGuard_Quarantine")
 AUDIT_PATH = DATA_DIR / "action_log.json"
@@ -54,6 +54,17 @@ _AUDIT_LOCK = threading.Lock()
 _MANIFEST_LOCK = threading.Lock()
 
 
+def _safe_params(params):
+    """审计参数限长, 防超大JSON写满日志。"""
+    try:
+        text = json.dumps(params, ensure_ascii=False, default=str)
+        if len(text) <= 4096:
+            return params
+    except Exception:
+        pass
+    return {"_truncated": str(params)[:4000]}
+
+
 def audit(action, params, ok, output):
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with _AUDIT_LOCK:  # 并发处置时避免读-改-写互相覆盖
@@ -62,10 +73,10 @@ def audit(action, params, ok, output):
             if AUDIT_PATH.exists():
                 logs = json.loads(AUDIT_PATH.read_text("utf-8"))
             logs.append({"time": now_ts(), "time_h": fmt_ts(now_ts()),
-                         "action": action, "params": params,
+                         "action": action, "params": _safe_params(params),
                          "ok": ok, "output": str(output)[:600]})
-            AUDIT_PATH.write_text(json.dumps(logs[-500:], ensure_ascii=False, indent=1),
-                                  "utf-8")
+            atomic_write_text(AUDIT_PATH,
+                              json.dumps(logs[-500:], ensure_ascii=False, indent=1))
         except Exception as e:
             # 审计失败不可静默: 输出到stderr便于发现取证链中断
             import sys
@@ -95,26 +106,54 @@ def quarantine_file(path):
     path = cand  # 关键: 后续操作使用解析出的真实路径, 而非原始命令串
     try:
         import hashlib
+        size = os.path.getsize(path)
+        if size > 2 * 1024 * 1024 * 1024:
+            return _fail("文件超过2GB, 为避免长时间阻塞已拒绝自动隔离, 请人工取证")
         h = hashlib.sha256()
         with open(path, "rb") as fh:
             for chunk in iter(lambda: fh.read(1024 * 512), b""):
                 h.update(chunk)
         sha256 = h.hexdigest()
         os.makedirs(QUAR_DIR, exist_ok=True)
+        acl_ok = True
+        if IS_WINDOWS:
+            # 隔离目录/文件只允许Administrators与SYSTEM, 普通用户不能执行/还原恶意PE
+            rc, _ = run_cmd(["icacls", QUAR_DIR, "/inheritance:r", "/grant:r",
+                             "*S-1-5-32-544:F", "*S-1-5-18:F"], timeout=15)
+            acl_ok = rc == 0
+            if not acl_ok:
+                return _fail("隔离目录权限设置失败, 已取消移动(防止恶意文件仍可执行)")
+        else:
+            try:
+                os.chmod(QUAR_DIR, 0o700)
+            except Exception:
+                acl_ok = False
         base = os.path.basename(path)
         dest = os.path.join(QUAR_DIR, base + "." + time.strftime("%Y%m%d%H%M%S") + ".quar")
         shutil.move(path, dest)
+        if IS_WINDOWS:
+            rc, _ = run_cmd(["icacls", dest, "/inheritance:r", "/grant:r",
+                             "*S-1-5-32-544:F", "*S-1-5-18:F"], timeout=15)
+            acl_ok = acl_ok and rc == 0
+        else:
+            try:
+                os.chmod(dest, 0o600)
+            except Exception:
+                acl_ok = False
         entry = {"time_h": fmt_ts(now_ts()), "orig": path, "dest": dest,
-                 "sha256": sha256, "size": os.path.getsize(dest)}
+                 "sha256": sha256, "size": os.path.getsize(dest), "acl_ok": acl_ok}
         DATA_DIR.mkdir(parents=True, exist_ok=True)
         with _MANIFEST_LOCK:  # 并发隔离时避免读-改-写互相覆盖
             manifest = []
             if MANIFEST_PATH.exists():
                 manifest = json.loads(MANIFEST_PATH.read_text("utf-8"))
             manifest.append(entry)
-            MANIFEST_PATH.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), "utf-8")
-        return {"ok": True, "output": "已隔离至 %s (sha256=%s)" % (dest, sha256[:16] + "..."),
-                "entry": entry}
+            atomic_write_text(MANIFEST_PATH,
+                              json.dumps(manifest, ensure_ascii=False, indent=1))
+        msg = "已隔离至 %s (sha256=%s...)" % (dest, sha256[:16])
+        if not acl_ok:
+            msg += "; 警告: 文件ACL设置失败, 请立即手工限制隔离目录权限"
+        return {"ok": acl_ok, "output": msg, "entry": entry}
     except Exception as e:
         return _fail("隔离失败: %s" % e)
 

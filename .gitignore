@@ -5,6 +5,12 @@ data/*
 !data/.gitkeep
 aptguard.pid
 
+# 本地配置/情报(可能含API Key或客户IOC, 禁止提交)
+config.json
+iocs.json
+local_iocs.json
+.packaged/
+
 # Python
 __pycache__/
 *.pyc

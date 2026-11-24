@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from collections import deque
+from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -16,7 +17,7 @@ from aptguard import threat
 from aptguard import analyzer
 from aptguard.flows import FlowTable, canonical_key
 from aptguard.dns import DnsTracker
-from aptguard.config import Config
+from aptguard.config import Config, DEFAULT_CONFIG
 
 HOST = "192.168.1.10"
 NOW = 1700000000.0
@@ -577,13 +578,13 @@ class TestIntelAndCorrelation(unittest.TestCase):
             def slow(name, d):
                 return lambda: {"tag": name}
             system.processes = types.SimpleNamespace(
-                get_processes_connections=lambda: {"processes": [], "connections": [], "port_map": []})
+                get_processes_connections=lambda rapid=False: {"processes": [], "connections": [], "port_map": []})
             system.events = types.SimpleNamespace(collect=lambda cfg: {"errors": []})
-            system.registry = types.SimpleNamespace(collect=lambda: {})
+            system.registry = types.SimpleNamespace(collect=lambda rapid=False: {})
             system.startup = types.SimpleNamespace(collect=lambda: {"prefetch": ["x"]})
             # 并行: 四路各0.15s, 总耗时应≈0.2s而非0.6s
             def delayed(name, d):
-                def f():
+                def f(*a, **k):
                     time.sleep(d)
                     return {"tag": name}
                 return f
@@ -622,6 +623,188 @@ class TestIntelAndCorrelation(unittest.TestCase):
         self.assertTrue(chains)
         self.assertGreaterEqual(len(chains[0]["stages"]), 2)
         self.assertIn("score", chains[0])
+
+
+class TestIncidentHardening(unittest.TestCase):
+    def test_flow_sample_budget(self):
+        try:
+            from scapy.all import IP, TCP
+        except Exception:
+            self.skipTest("scapy not installed")
+        t = FlowTable()
+        t.set_host_ips({HOST})
+        t.MAX_SAMPLES, t.TS_KEEP = 10, 4
+        for i in range(5):
+            for j in range(3):
+                p = IP(src=HOST, dst="8.8.8.8") / TCP(sport=50000 + i, dport=443)
+                p.time = NOW + i * 10 + j
+                t.on_packet(p)
+        stored = sum(len(f["ts_src"]) + len(f["ts_dst"]) for f in t.flows.values())
+        self.assertLessEqual(t._sample_count, 10)
+        self.assertLessEqual(stored, 10)
+        self.assertTrue(all("ts" not in f for f in t.flows.values()))
+
+    def test_dns_sample_budget(self):
+        try:
+            from scapy.all import IP, UDP, DNS, DNSQR
+        except Exception:
+            self.skipTest("scapy not installed")
+        d = DnsTracker()
+        d.MAX_TS_SAMPLES, d.TS_KEEP = 5, 3
+        for i in range(3):
+            for j in range(3):
+                p = IP(src=HOST, dst="8.8.8.8") / UDP(sport=53000, dport=53) / \
+                    DNS(id=i * 3 + j, qr=0, qd=DNSQR(qname="d%d.example.org" % i))
+                d.handle(p, NOW + i * 10 + j)
+        stored = sum(len(r.get("ts") or ()) for r in d.domains.values())
+        self.assertLessEqual(d._ts_count, 5)
+        self.assertLessEqual(stored, 5)
+
+    def test_ioc_suffix_match_is_indexed(self):
+        iocs = {"evil%d.com" % i for i in range(50000)}
+        doms = ["normal%d.com" % i for i in range(1000)]
+        import time
+        t0 = time.time()
+        hits = sum(bool(analyzer._ioc_domain_match(d, iocs)) for d in doms)
+        self.assertLess(time.time() - t0, 1.0)
+        self.assertEqual(hits, 0)
+        self.assertEqual(analyzer._ioc_domain_match("sub.evil42.com", iocs), "evil42.com")
+
+    def test_ioc_limits_and_meta_cache(self):
+        c = Config(root=tempfile.mkdtemp())
+        c.MAX_IOCS_PER_TYPE, c.MAX_IOC_TOTAL = 2, 2
+        self.assertFalse(c.save_iocs({"domains": ["a.com", "b.com", "c.com"]}))
+        self.assertFalse(c.save_iocs({"domains": ["x" * 513]}))
+        c.MAX_IOCS_PER_TYPE, c.MAX_IOC_TOTAL = 50000, 100000
+        c.save_iocs({"domains": [{"value": "evil.com", "family": "cobaltstrike",
+                                   "confidence": 90, "tags": ["c2"]}]})
+        self.assertEqual(c.ioc_meta("evil.com")["family"], "cobaltstrike")
+        self.assertIs(c.ioc_meta("evil.com"), c.ioc_meta("evil.com"))  # 索引缓存命中
+
+    def test_local_ioc_enrichment_evidence(self):
+        from aptguard import ir_intel
+        c = Config(root=tempfile.mkdtemp())
+        c.save_iocs({"domains": [{"value": "evil.com", "family": "cobaltstrike",
+                                   "confidence": 92, "tags": ["c2"]}]})
+        f = {"id": "x", "intel": {"domains": ["evil.com"]}}
+        ir_intel.enrich_finding(f, c)
+        self.assertEqual(f["intel"]["builtin_family"], "cobaltstrike")
+        self.assertEqual(f["intel"]["builtin_confidence"], 92)
+        self.assertEqual(f["intel"]["enrichment"][0]["source"], "manual")
+
+    def test_inbound_download_not_exfil(self):
+        cfg, t = new_config(), new_table()
+        make_flow(t, "7.7.7.7", HOST, 40000, 80,
+                  nbytes=200 * 1024 * 1024, out=200 * 1024 * 1024, last=NOW)
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        self.assertFalse(any("外传" in f["title"] for f in fs))
+
+    def test_inbound_ioc_uses_block_in(self):
+        cfg, t = new_config(), new_table()
+        cfg.save_iocs({"ips": ["6.6.6.6"]})
+        make_flow(t, "6.6.6.6", HOST, 40000, 443, last=NOW)
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        f = next(x for x in fs if "IOC地址" in x["title"])
+        self.assertEqual(f["actions"][0]["type"], "block_ip_in")
+
+    def test_intel_lookup_requires_post_and_token(self):
+        from aptguard.server import AppState, create_app
+        from aptguard.capture import CaptureEngine
+        from aptguard import intel_lookup
+        cfg = Config(root=tempfile.mkdtemp())
+        cfg.set_section("intel", {"online_lookup": True, "provider": "vt",
+                                  "api_key": "TESTKEY", "cache_ttl": 99999})
+        t, d = FlowTable(), DnsTracker()
+        st = AppState(cfg, t, d, CaptureEngine(t, d))
+        old_cache, old_http = intel_lookup.CACHE_PATH, intel_lookup._http_json
+        called = []
+        try:
+            intel_lookup.CACHE_PATH = Path(tempfile.mkdtemp()) / "cache.json"
+            intel_lookup._http_json = lambda url, headers=None, timeout=12: (
+                called.append((url, headers)) or
+                {"data": {"attributes": {"last_analysis_stats": {"malicious": 1}}}})
+            client = create_app(st).test_client()
+            r = client.post("/api/intel/lookup", json={"type": "ip", "value": "8.8.8.8"},
+                            headers={"Host": "127.0.0.1"})
+            self.assertEqual(r.status_code, 403)
+            self.assertEqual(len(called), 0)
+            tok = client.get("/api/overview", headers={"Host": "127.0.0.1"}).get_json()["csrf_token"]
+            r = client.post("/api/intel/lookup", json={"type": "ip", "value": "8.8.8.8", "token": tok},
+                            headers={"Host": "127.0.0.1"})
+            self.assertEqual(r.status_code, 200)
+            self.assertEqual(len(called), 1)
+        finally:
+            intel_lookup.CACHE_PATH, intel_lookup._http_json = old_cache, old_http
+
+    def test_sensitive_trailing_dot(self):
+        from aptguard.intel_lookup import is_sensitive
+        self.assertTrue(is_sensitive("service.local."))
+        self.assertTrue(is_sensitive("pc-001."))
+
+    def test_security_headers_and_lan_token(self):
+        from aptguard.server import AppState, create_app
+        from aptguard.capture import CaptureEngine
+        cfg = Config(root=tempfile.mkdtemp())
+        t, d = FlowTable(), DnsTracker()
+        st = AppState(cfg, t, d, CaptureEngine(t, d))
+        st.require_access_token = True
+        client = create_app(st).test_client()
+        self.assertEqual(client.get("/", headers={"Host": "127.0.0.1"}).status_code, 403)
+        r = client.get("/?token=" + st.access_token, headers={"Host": "127.0.0.1"})
+        self.assertEqual(r.status_code, 200)
+        self.assertIn("X-Frame-Options", r.headers)
+        self.assertEqual(r.headers["X-Frame-Options"], "DENY")
+        r.close()
+        client.get("/api/overview", headers={"Host": "127.0.0.1"}).close()
+
+    def test_packaged_templates_are_sanitized(self):
+        import json
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        with open(os.path.join(root, "config.example.json"), encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        self.assertFalse(cfg.get("intel", {}).get("api_key"))
+        self.assertFalse(cfg["intel"]["online_lookup"])
+        for sec in ("web", "capture", "analysis", "collect", "intel"):
+            self.assertEqual(set(cfg.get(sec, {})), set(DEFAULT_CONFIG.get(sec, {})), sec)
+        with open(os.path.join(root, "iocs.example.json"), encoding="utf-8") as fh:
+            iocs = json.load(fh)
+        self.assertEqual(sum(len(iocs[k]) for k in Config.IOC_KEYS), 0)
+        with open(os.path.join(root, "APTGuard.spec"), encoding="utf-8") as fh:
+            spec = fh.read()
+        self.assertIn(".packaged", spec)
+        self.assertIn("os.path.abspath(SPECPATH)", spec)
+
+    def test_incident_export_outputs_html_and_json(self):
+        import main as app_main
+        from aptguard import demo_data
+        from aptguard.server import AppState
+        from aptguard.capture import CaptureEngine
+        cfg = Config(root=tempfile.mkdtemp())
+        cfg.demo_iocs = dict(demo_data.DEMO_IOCS)
+        t, d = FlowTable(), DnsTracker()
+        st = AppState(cfg, t, d, CaptureEngine(t, d))
+        st.system = demo_data.build_demo_system()
+        st.system_time = NOW
+        old = app_main.DATA_DIR
+        try:
+            app_main.DATA_DIR = Path(tempfile.mkdtemp())
+            html, js = app_main.export_incident(st)
+            self.assertTrue(html.exists() and js.exists())
+            self.assertIn("APTGuard", html.read_text(encoding="utf-8")[:500])
+            import json
+            data = json.loads(js.read_text(encoding="utf-8"))
+            self.assertIn("findings", data)
+            self.assertIn("chains", data)
+        finally:
+            app_main.DATA_DIR = old
+
+    def test_audit_params_and_atomic_write(self):
+        self.assertIn("_truncated", ex._safe_params({"x": "a" * 10000}))
+        from aptguard.util import atomic_write_text
+        p = Path(tempfile.mkdtemp()) / "x.json"
+        atomic_write_text(p, '{"ok":true}')
+        self.assertEqual(p.read_text(), '{"ok":true}')
+        self.assertEqual(list(p.parent.glob(".aptguard-*.tmp")), [])
 
 
 class TestHotPath(unittest.TestCase):

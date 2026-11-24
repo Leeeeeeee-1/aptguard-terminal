@@ -15,7 +15,7 @@ from aptguard.flows import FlowTable
 from aptguard.dns import DnsTracker
 from aptguard.capture import CaptureEngine
 from aptguard.server import AppState, create_app
-from aptguard.util import fmt_ts, is_admin, run_cmd
+from aptguard.util import fmt_ts, is_admin, run_cmd, now_ts, atomic_write_text
 
 PID_FILE = PROJECT_ROOT / "aptguard.pid"
 
@@ -26,7 +26,7 @@ def log(msg):
 
 def write_pid():
     try:
-        PID_FILE.write_text(str(os.getpid()), "utf-8")
+        atomic_write_text(PID_FILE, str(os.getpid()))
     except Exception:
         pass
 
@@ -53,11 +53,10 @@ def _pid_is_python(pid):
                               timeout=10)
             if rc == 0 and ("main.py" in out or "aptguard" in out.lower()):
                 return True
-            rc, out = run_cmd(["tasklist", "/fi", "PID eq %s" % pid,
-                               "/fo", "csv", "/nh"], timeout=10)
-            return rc == 0 and "python" in out.lower()
-        rc, out = run_cmd(["ps", "-p", str(pid), "-o", "comm="], timeout=8)
-        return rc == 0 and "python" in out.lower()
+            # 不再回退为"只要是Python就杀": PID复用/权限不足时宁可跳过, 避免误杀
+            return False
+        rc, out = run_cmd(["ps", "-p", str(pid), "-o", "command="], timeout=8)
+        return rc == 0 and ("main.py" in out or "aptguard" in out.lower())
     except Exception:
         return False
 
@@ -150,9 +149,57 @@ def wait_import(engine, timeout=600):
         log("pcap 解析完成: %d 个报文" % job.get("done", 0))
 
 
+def wait_system(state, timeout=180):
+    """等待后台取证完成(超时也不阻塞应急报告输出)。"""
+    deadline = time.time() + timeout
+    while state.system_running and time.time() < deadline:
+        time.sleep(0.5)
+
+
+def export_incident(state):
+    """输出应急HTML报告 + JSON摘要, 返回(html路径, json路径)。"""
+    import json as _json
+    from aptguard.report import build_report
+    from aptguard.threat import risk_summary
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    html_path = DATA_DIR / ("incident_%s.html" % stamp)
+    json_path = DATA_DIR / ("incident_%s.json" % stamp)
+    findings = state.all_findings()
+    html_path.write_text(build_report(state), encoding="utf-8")
+    summary = {
+        "generated": now_ts(), "stats": state.table.stats_summary(),
+        "risk": risk_summary(findings), "findings": findings,
+        "chains": state.attack_chains(),
+    }
+    json_path.write_text(_json.dumps(summary, ensure_ascii=False, indent=2, default=str),
+                         encoding="utf-8")
+    return html_path, json_path
+
+
+def print_incident_summary(state, html_path=None):
+    from aptguard.threat import risk_summary
+    findings = state.all_findings()
+    risk = risk_summary(findings)
+    stats = state.table.stats_summary()
+    log("=" * 56)
+    log("应急分析完成: %s / 风险评分 %s" % (risk["level_cn"], risk["score"]))
+    log("会话 %s · 报文 %s · 流量 %s · 告警 %s 条" % (
+        stats["flows"], stats["packets"], stats["bytes_h"], len(findings)))
+    for f in findings[:8]:
+        log("  [%s] %s" % (f["severity"], f["title"]))
+    if html_path:
+        log("HTML报告: %s" % html_path)
+    log("=" * 56)
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="APTGuard - 终端APT流量可视化分析与取证处置工具")
+    parser.add_argument("--incident", action="store_true",
+                        help="应急一键模式: 快采+定时抓包+自动报告后退出")
+    parser.add_argument("--duration", type=int, metavar="SEC",
+                        help="抓包持续秒数; 到时自动停止并出报告")
     parser.add_argument("--rapid", action="store_true", help="应急快扫: 精简采集, 跳过慢项, 快速出结果")
     parser.add_argument("--no-capture", action="store_true", help="不启动抓包(仅取证/离线)")
     parser.add_argument("--pcap", metavar="FILE", help="离线分析指定 pcap 文件")
@@ -160,12 +207,24 @@ def main():
     parser.add_argument("--demo", action="store_true", help="演示模式(合成APT流量+模拟取证)")
     parser.add_argument("--collect-only", action="store_true", help="只执行系统取证并导出JSON后退出")
     parser.add_argument("--import-intel", metavar="FILE", help="导入离线情报feed(自动识别格式)后退出")
+    parser.add_argument("--add-ioc", action="append", metavar="TYPE=VALUE",
+                        help="快速添加本地IOC后退出(如 domain=evil.com, 可重复)")
+    parser.add_argument("--ioc-family", default="", help="--add-ioc的家族标注")
+    parser.add_argument("--ioc-confidence", type=int, default=80, help="--add-ioc置信度0~100")
+    parser.add_argument("--ioc-tags", default="", help="--add-ioc标签(逗号分隔)")
     parser.add_argument("--iface", help="抓包网卡名(默认自动选择)")
     parser.add_argument("--bpf", help="BPF过滤表达式")
     parser.add_argument("--host", help="Web监听地址(默认127.0.0.1)")
     parser.add_argument("--port", type=int, help="Web端口(默认5000)")
     parser.add_argument("--no-browser", action="store_true", help="启动后不自动打开浏览器")
     args = parser.parse_args()
+
+    if args.incident:
+        args.rapid = True
+        if args.duration is None:
+            args.duration = 120
+    if args.duration is not None and not (10 <= args.duration <= 3600):
+        parser.error("--duration 必须在 10~3600 秒之间")
 
     if args.cleanup:
         do_cleanup(full_wipe=False)
@@ -180,7 +239,46 @@ def main():
                        "failed_max_events": 60, "proc_events_max": 40,
                        "powershell_max": 30})
         config.set_section("collect", merged)
-        log("[!] 应急快扫模式: 精简采集(事件减量/跳过Prefetch与防火墙查询), 规则全开")
+        if args.incident:
+            # 感染主机应急模式绝不外发IOC, 即使用户配置过在线查询
+            intel_cfg = dict(config.get("intel", {}))
+            intel_cfg["online_lookup"] = False
+            intel_cfg["builtin_enrich"] = True
+            config.set_section("intel", intel_cfg)
+            log("[!] 应急一键模式: 快采 + %s秒抓包 + 本地情报富化 + 自动报告" % args.duration)
+        else:
+            log("[!] 应急快扫模式: 精简采集(事件减量/跳过Prefetch与防火墙查询), 规则全开")
+
+    if args.add_ioc:
+        type_map = {"ip": "ips", "ips": "ips", "domain": "domains", "domains": "domains",
+                    "process": "process_names", "proc": "process_names",
+                    "hash": "file_hashes", "file_hashes": "file_hashes"}
+        full = config.iocs_disk()
+        seen = {d["value"].lower() for k in config.IOC_KEYS for d in full[k]}
+        added = 0
+        for spec in args.add_ioc:
+            if "=" not in spec:
+                log("[!] IOC格式错误, 应为 TYPE=VALUE: %s" % spec)
+                return
+            typ, val = spec.split("=", 1)
+            key = type_map.get(typ.strip().lower())
+            val = val.strip()
+            if not key or not val or len(val) > config.MAX_IOC_VALUE:
+                log("[!] IOC类型或值不合法: %s" % spec)
+                return
+            if val.lower() in seen:
+                continue
+            full[key].append({"value": val, "confidence": max(0, min(100, args.ioc_confidence)),
+                              "source": "manual", "family": args.ioc_family[:80],
+                              "expires": "", "tags": [x.strip()[:32] for x in args.ioc_tags.split(",") if x.strip()][:20],
+                              "note": "cli:add-ioc"})
+            seen.add(val.lower())
+            added += 1
+        if config.save_iocs(full):
+            log("已添加 %d 条本地IOC(重启后仍生效, 不联网)" % added)
+        else:
+            log("[!] IOC保存失败(可能超过数量上限)")
+        return
 
     if args.import_intel:
         from aptguard import intel_feed
@@ -274,7 +372,12 @@ def main():
     if host not in ("127.0.0.1", "localhost", "::1"):
         log("[!] 警告: 监听非回环地址 %s, 同网段他人可访问界面与取证数据, 请确保网络可信" % host)
     state.bind_host = host  # 供 Web 守卫放行显式绑定的非回环地址
-    url = "http://%s:%s" % (host, port)
+    state.require_access_token = host not in ("127.0.0.1", "localhost", "::1")
+    url_host = "[%s]" % host if ":" in host and not host.startswith("[") else host
+    url = "http://%s:%s" % (url_host, port)
+    if state.require_access_token:
+        url += "/?token=%s" % state.access_token
+        log("[!] 非回环监听已启用访问token; 请使用上方带token的URL访问")
 
     if not args.no_browser and config.get("web.auto_browser", True):
         threading.Timer(1.2, lambda: webbrowser.open(url)).start()
@@ -286,11 +389,38 @@ def main():
     log("退出与痕迹清理: clean.bat 或 python main.py --cleanup")
     log("=" * 56)
     write_pid()
+    app = create_app(state)
+    timer = None
     try:
-        create_app(state).run(host=host, port=port, threaded=True)
+        if args.duration is not None:
+            from werkzeug.serving import make_server
+            srv = make_server(host, port, app, threaded=True)
+
+            def _finish_incident():
+                log("[i] 抓包时间到(%s秒), 正在停止并生成应急报告..." % args.duration)
+                engine.stop()
+                wait_system(state)
+                html_path = None
+                try:
+                    html_path, _ = export_incident(state)
+                    print_incident_summary(state, html_path)
+                except Exception as e:
+                    log("[!] 报告生成失败: %s" % e)
+                finally:
+                    srv.shutdown()
+
+            timer = threading.Timer(args.duration, _finish_incident)
+            timer.daemon = True
+            timer.start()
+            log("[i] 应急定时模式: %s 秒后自动停止并退出" % args.duration)
+            srv.serve_forever()
+        else:
+            app.run(host=host, port=port, threaded=True)
     except KeyboardInterrupt:
         pass
     finally:
+        if timer:
+            timer.cancel()
         engine.stop()
         remove_pid()
         log("已退出")

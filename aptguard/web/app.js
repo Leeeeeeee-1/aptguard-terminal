@@ -123,7 +123,10 @@ document.addEventListener("click", e => {
     e.preventDefault();
     const type = lk.dataset.type, value = lk.dataset.value;
     toast("查询中…");
-    api("/api/intel/lookup?type=" + encodeURIComponent(type) + "&value=" + encodeURIComponent(value))
+    api("/api/intel/lookup", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({type, value}),
+    })
       .then(r => {
         if (r.blocked) { toast("已拦截: " + r.error, false); return; }
         if (r.data) {

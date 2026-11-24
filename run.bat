@@ -2,12 +2,15 @@
 chcp 936 >nul
 title APTGuard
 cd /d "%~dp0"
+if not exist config.json copy /Y config.example.json config.json >nul
+if not exist iocs.json copy /Y iocs.example.json iocs.json >nul
 
 rem ===== 自动请求管理员权限(抓包/Security日志/一键处置均需要) =====
-net session >nul 2>&1
+fltmc >nul 2>&1
 if %errorlevel% neq 0 (
     echo [i] 正在请求管理员权限, 请在弹窗中点击"是"...
-    powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -ArgumentList '%*' -Verb RunAs" >nul 2>nul
+    set "APTGUARD_SELF=%~f0"
+    powershell -NoProfile -Command "Start-Process -FilePath $env:APTGUARD_SELF -Verb RunAs" >nul 2>nul
     exit /b
 )
 
@@ -30,5 +33,5 @@ if %errorlevel% neq 0 (
 )
 
 echo [i] 启动 APTGuard (关闭本窗口即停止; 痕迹清理请运行 clean.bat)...
-python main.py %*
+python main.py
 pause

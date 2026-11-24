@@ -35,7 +35,8 @@ def canonical_key(proto, a_ip, a_port, b_ip, b_port):
 
 class FlowTable(object):
     MAX_FLOWS = 120000
-    TS_KEEP = 500      # 每流每方向保留的时间戳样本数(用于心跳分析)
+    TS_KEEP = 128      # 每流每方向样本上限(足够心跳判定, 避免内存放大)
+    MAX_SAMPLES = 500000  # 全局时间戳样本预算: 高连接量下防OOM
     HIST_KEEP = 240    # 时间线分钟桶上限(近4小时)
 
     def __init__(self):
@@ -49,6 +50,7 @@ class FlowTable(object):
         self.total_bytes = 0     # 增量维护, 避免统计时全量求和
         self.hist = {}           # 分钟桶 -> 报文数, 增量维护供时间线O(桶数)
         self._proc_names = set()
+        self._sample_count = 0   # 全局时间戳样本预算(防恶意短连接打满内存)
 
     # ------------------------------------------------------------------
     def set_host_ips(self, ips):
@@ -113,6 +115,7 @@ class FlowTable(object):
                     if len(self.flows) >= self.MAX_FLOWS:
                         _, old = self.flows.popitem(last=False)
                         self.total_bytes -= old["bytes"]
+                        self._sample_count -= len(old.get("ts_src") or ()) + len(old.get("ts_dst") or ())
                         self.drop_count += 1
                     f = {"key": "|".join(str(x) for x in key),
                          "proto": proto, "src_ip": src_ip, "src_port": sport,
@@ -123,9 +126,9 @@ class FlowTable(object):
                          "first": ts, "last": ts,
                          "syn": 0, "fin": 0, "rst": 0, "psh": 0,
                          "pid": None, "process": None, "tags": [], "ioc": False,
-                         "ts": deque(maxlen=self.TS_KEEP),
                          # 按 canonical 方向存样本: 方向判定延迟到分析期,
-                         # 离线pcap推断主机后也能取到正确的出站样本
+                         # 离线pcap推断主机后也能取到正确的出站样本。
+                         # 不再保存重复的 ts(旧版3份样本导致120k流外推5.6GB)。
                          "ts_src": deque(maxlen=self.TS_KEEP),
                          "ts_dst": deque(maxlen=self.TS_KEEP)}
                     self.flows[key] = f
@@ -136,11 +139,18 @@ class FlowTable(object):
                 # 方向样本与字节: 与 host_ips 无关, 始终按 canonical src/dst 记录,
                 # 供主机推断后精确重算出站字节(修复离线首包近似)
                 if src_ip == f["src_ip"]:
-                    f["ts_src"].append(ts)
+                    buf = f["ts_src"]
                     f["bytes_src"] += plen
                 else:
-                    f["ts_dst"].append(ts)
+                    buf = f["ts_dst"]
                     f["bytes_dst"] += plen
+                # 全局预算耗尽后, 新流不再保存样本; 已满的流继续滑动更新最近样本。
+                if len(buf) < self.TS_KEEP:
+                    if self._sample_count < self.MAX_SAMPLES:
+                        buf.append(ts)
+                        self._sample_count += 1
+                else:
+                    buf.append(ts)
 
                 # 计算本机/远端端点(基于实际IP)。host_ips 可能后置刷新, 故每包重算。
                 if src_ip in self.host_ips and dst_ip not in self.host_ips:
@@ -163,7 +173,6 @@ class FlowTable(object):
                     f["first"] = ts
                 if ts > f["last"]:
                     f["last"] = ts
-                f["ts"].append(ts)
                 if flags:
                     if "S" in flags and "A" not in flags:
                         f["syn"] += 1
@@ -261,7 +270,7 @@ class FlowTable(object):
             return f["ts_src"]
         if f.get("local_ip") == f["dst_ip"]:
             return f["ts_dst"]
-        return f["ts"]
+        return ()
 
     def _local_endpoint(self, f):
         if f["src_ip"] in self.host_ips:
@@ -312,7 +321,7 @@ class FlowTable(object):
                                                  f["src_port"], f["dst_port"])
                     if qq not in hay.lower():
                         continue
-                ts = list(f["ts"])
+                ts = list(self.out_samples(f))
                 deltas = [round(b - a, 1) for a, b in zip(ts[-60:], ts[-59:])]
                 rows.append({
                     "key": f["key"], "proto": f["proto"],

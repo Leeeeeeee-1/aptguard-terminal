@@ -18,16 +18,31 @@ if errorlevel 1 (
 echo [1/4] 安装依赖(清华镜像)...
 python -m pip install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
-python -m pip install "pyinstaller>=5,<6" -i https://pypi.tuna.tsinghua.edu.cn/simple
+for /f %%v in ('python -c "import sys;print(sys.version_info[1])"') do set "PYMINOR=%%v"
+if %PYMINOR% GEQ 11 (
+  python -m pip install "pyinstaller>=6,<7" -i https://pypi.tuna.tsinghua.edu.cn/simple
+) else (
+  python -m pip install "pyinstaller>=5,<6" -i https://pypi.tuna.tsinghua.edu.cn/simple
+)
 if errorlevel 1 (
   echo [!] 依赖安装失败
   pause
   exit /b 1
 )
 
-echo [2/4] 清理旧构建...
+echo [2/4] 清理旧构建并生成净化模板...
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
+if exist .packaged rmdir /s /q .packaged
+mkdir .packaged
+copy /Y config.example.json .packaged\config.json >nul
+copy /Y iocs.example.json .packaged\iocs.json >nul
+python -c "import json;d=json.load(open('.packaged/config.json'));assert not d.get('intel',{}).get('api_key'), 'packaged config contains api_key'"
+if errorlevel 1 (
+  echo [!] 净化配置校验失败
+  pause
+  exit /b 1
+)
 
 echo [3/4] PyInstaller 打包(onefile 单文件 exe)...
 pyinstaller --noconfirm --clean APTGuard.spec
@@ -46,9 +61,10 @@ echo [4/4] 整理分发包...
 rem onefile: exe 自带运行时, 配置/IOC 已内嵌; 现场可改的配置文件随包附带
 mkdir dist\release 2>nul
 copy /Y dist\APTGuard.exe dist\release\ >nul
-copy /Y config.json dist\release\ >nul
-copy /Y iocs.json dist\release\ >nul
+copy /Y .packaged\config.json dist\release\config.json >nul
+copy /Y .packaged\iocs.json dist\release\iocs.json >nul
 copy /Y README.md dist\release\ >nul
+copy /Y incident-packaged.bat dist\release\APTGuard-Incident.bat >nul
 mkdir dist\release\captures 2>nul
 mkdir dist\release\data 2>nul
 powershell -NoProfile -Command "Compress-Archive -Path 'dist\release\*' -DestinationPath 'dist\APTGuard-green-win.zip' -Force"

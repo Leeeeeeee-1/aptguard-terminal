@@ -41,6 +41,9 @@ class AppState(object):
         # CSRF 防护: 一次性token, 处置等敏感操作必须携带
         import secrets
         self.csrf_token = secrets.token_hex(24)
+        # 非回环监听时额外要求访问token(通过?token=换取HttpOnly cookie)
+        self.access_token = secrets.token_urlsafe(24)
+        self.require_access_token = False
 
     # ------------------------------------------------------------ 分析
     def network_findings(self, ttl=8.0):
@@ -157,6 +160,9 @@ def _invalidate_analysis_cache(state):
 def create_app(state):
     app = Flask("aptguard", static_folder=str(WEB_DIR), static_url_path="/static")
     app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
+    MAX_PCAP = 256 * 1024 * 1024
+    MAX_FEED = 10 * 1024 * 1024
+    MAX_JSON = 2 * 1024 * 1024
 
     # ------------------------------------------------ 本地-only + CSRF 统一守卫
     # 修复: 旧版仅对 /api/respond/execute 做 Origin 前缀匹配, 可被
@@ -166,6 +172,19 @@ def create_app(state):
         from urllib.parse import urlparse
         if not request.path.startswith("/api/"):
             return None
+        if state.require_access_token:
+            import hmac
+            supplied = request.cookies.get("aptguard_access") or request.headers.get("X-APTGuard-Token", "")
+            if not hmac.compare_digest(str(supplied), str(state.access_token)):
+                return _json({"error": "access token required"}, 403)
+        # 路由级大小上限(在读取body前拒绝, 防500MB feed/JSON进内存)
+        size = int(request.content_length or 0)
+        if request.path == "/api/pcap/import" and size > MAX_PCAP:
+            return _json({"error": "pcap too large (max 256MB)"}, 413)
+        if request.path == "/api/iocs/import" and size > MAX_FEED:
+            return _json({"error": "feed too large (max 10MB)"}, 413)
+        if request.path in ("/api/iocs", "/api/respond/execute") and size > MAX_JSON:
+            return _json({"error": "request too large"}, 413)
         # 允许的 Host/Origin: 回环地址 + 本机全部网卡IP + 用户显式绑定的地址。
         # 这样 --host 非回环时局域网可访问, 同时仍拦截 evil.com 之类 rebinding。
         allowed = {"127.0.0.1", "localhost", "::1"}
@@ -175,7 +194,11 @@ def create_app(state):
             pass
         if state.bind_host and state.bind_host not in ("0.0.0.0", "::", ""):
             allowed.add(state.bind_host)
-        host = (request.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+        raw_host = (request.headers.get("Host") or "").strip().lower()
+        if raw_host.startswith("["):
+            host = raw_host[1:].split("]", 1)[0]
+        else:
+            host = raw_host.rsplit(":", 1)[0]
         if host not in {a.lower() for a in allowed}:
             return _json({"error": "forbidden host (DNS rebinding?)"}, 403)
         origin = request.headers.get("Origin")
@@ -190,9 +213,28 @@ def create_app(state):
                 return _json({"error": "invalid csrf token"}, 403)
         return None
 
+    @app.after_request
+    def _security_headers(resp):
+        # 防点击劫持/嗅探/Referrer泄漏; API响应禁止缓存
+        resp.headers["X-Frame-Options"] = "DENY"
+        resp.headers["X-Content-Type-Options"] = "nosniff"
+        resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Content-Security-Policy"] = "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+        if request.path.startswith("/api/"):
+            resp.headers["Cache-Control"] = "no-store"
+        return resp
+
     # ------------------------------------------------ 静态页
     @app.route("/")
     def index():
+        if state.require_access_token:
+            import hmac
+            token = request.args.get("token", "")
+            if not hmac.compare_digest(str(token), str(state.access_token)):
+                return _json({"error": "access token required"}, 403)
+            resp = send_file(str(WEB_DIR / "index.html"))
+            resp.set_cookie("aptguard_access", state.access_token, httponly=True, samesite="Strict")
+            return resp
         return send_file(str(WEB_DIR / "index.html"))
 
     # ------------------------------------------------ 总览
@@ -247,7 +289,26 @@ def create_app(state):
         # 客户端文件名不可信: 去除路径分隔符/特殊字符, 防止目录穿越
         safe = secure_filename(fh.filename or "") or "capture.pcap"
         path = CAPTURES_DIR / ("upload_%s_%s" % (int(time.time()), safe))
-        fh.save(str(path))
+        # 流式写入并限制实际大小(content_length可缺失/伪造)
+        total = 0
+        try:
+            with open(str(path), "wb") as out:
+                while True:
+                    chunk = fh.stream.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > MAX_PCAP:
+                        out.close()
+                        path.unlink(missing_ok=True)
+                        return _json({"ok": False, "msg": "pcap超过256MB上限"}, 413)
+                    out.write(chunk)
+        except Exception as e:
+            try:
+                path.unlink(missing_ok=True)
+            except Exception:
+                pass
+            return _json({"ok": False, "msg": "上传失败: %s" % e}, 500)
         # 只保留最近20个上传pcap, 防重复导入占满磁盘
         try:
             ups = sorted(CAPTURES_DIR.glob("upload_*"),
@@ -346,7 +407,9 @@ def create_app(state):
 
     @app.route("/api/iocs", methods=["POST"])
     def api_iocs_save():
-        body = request.get_json(silent=True) or {}
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return _json({"ok": False, "msg": "IOC数据格式错误"}, 400)
         ok = state.config.save_iocs(body)
         _invalidate_analysis_cache(state)
         return _json({"ok": ok})
@@ -358,11 +421,17 @@ def create_app(state):
         if not fh:
             return _json({"ok": False, "msg": "未收到文件"}, 400)
         from . import intel_feed
-        raw = fh.read().decode("utf-8", "replace")
+        raw_bytes = fh.read(MAX_FEED + 1)
+        if len(raw_bytes) > MAX_FEED:
+            return _json({"ok": False, "msg": "feed超过10MB上限"}, 413)
+        raw = raw_bytes.decode("utf-8", "replace")
         fmt = request.form.get("format") or "auto"
-        parsed = intel_feed.parse(raw, fmt)
-        merged = intel_feed.merge_into(state.config.iocs_disk(), parsed)
-        ok = state.config.save_iocs(merged)
+        try:
+            parsed = intel_feed.parse(raw, fmt)
+            merged = intel_feed.merge_into(state.config.iocs_disk(), parsed)
+            ok = state.config.save_iocs(merged)
+        except Exception:
+            return _json({"ok": False, "msg": "feed格式错误或超过IOC数量上限"}, 400)
         if ok:
             _invalidate_analysis_cache(state)
         return _json({"ok": ok, "format": fmt,
@@ -385,9 +454,13 @@ def create_app(state):
 
     @app.route("/api/respond/execute", methods=["POST"])
     def api_respond_execute():
-        body = request.get_json(silent=True) or {}
-        action = str(body.get("action", ""))
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return _json({"ok": False, "output": "请求格式错误"}, 400)
+        action = str(body.get("action", ""))[:128]
         params = body.get("params") or {}
+        if not isinstance(params, dict):
+            return _json({"ok": False, "output": "params必须是对象"}, 400)
         # CSRF 防护: 必须携带启动时的 token + confirm + 本机 Origin
         if body.get("token") != state.csrf_token:
             return _json({"ok": False, "output": "处置凭证无效(请刷新页面重试)"}, 403)
@@ -440,12 +513,17 @@ def create_app(state):
         v = request.args.get("value", "")
         return _json({"rows": intel.build_urls(t, v)})
 
-    @app.route("/api/intel/lookup")
+    @app.route("/api/intel/lookup", methods=["POST"])
     def api_intel_lookup():
-        """可选在线查询: 默认关闭; 私网/内网IOC一律不外发。"""
+        """可选在线查询: 默认关闭; POST+CSRF; 私网/内网IOC一律不外发。"""
         from .intel_lookup import lookup
-        t = request.args.get("type", "ip")
-        v = request.args.get("value", "")
+        body = request.get_json(silent=True)
+        if not isinstance(body, dict):
+            return _json({"error": "请求格式错误"}, 400)
+        t = str(body.get("type") or "ip").lower()
+        t = {"ip": "ips", "domain": "domains", "hash": "file_hashes",
+             "process": "process_names"}.get(t, t)
+        v = str(body.get("value") or "")[:512]
         return _json(lookup(t, v, state.config))
 
     # ------------------------------------------------ 报告
@@ -465,6 +543,9 @@ def create_app(state):
 
     @app.errorhandler(Exception)
     def api_error(e):
-        return _json({"error": str(e)}, 500)
+        import sys
+        import traceback
+        traceback.print_exc(file=sys.stderr)
+        return _json({"error": "internal error"}, 500)
 
     return app

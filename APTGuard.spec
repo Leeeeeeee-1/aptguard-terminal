@@ -11,7 +11,7 @@ G0 教训(来自 zcode artifact): hiddenimports 必须按静态 import 闭包逐
 """
 import os
 
-ROOT = os.path.abspath(SPECPATH + "/..")  # 项目根(spec 在项目根)
+ROOT = os.path.abspath(SPECPATH)  # spec 位于项目根
 
 # ── 本地包全部模块(静态闭包, 含函数级惰性导入) ──────────────────────
 APP_MODULES = [
@@ -45,8 +45,9 @@ HIDDEN = sorted(set(APP_MODULES + THIRD_MODULES))
 # ── datas: 运行时数据(缺一样会崩/静默降级) ────────────────────────────
 DATAS = [
     (os.path.join(ROOT, "aptguard", "web"), "web"),  # 前端/ECharts ~1MB
-    (os.path.join(ROOT, "config.json"), "."),
-    (os.path.join(ROOT, "iocs.json"), "."),
+    # 只打包净化模板(build.bat生成.packaged), 绝不嵌入工作区密钥/客户IOC
+    (os.path.join(ROOT, ".packaged", "config.json"), "."),
+    (os.path.join(ROOT, ".packaged", "iocs.json"), "."),
     (os.path.join(ROOT, "README.md"), "."),
 ]
 
@@ -71,6 +72,7 @@ exe = EXE(
     name="APTGuard",
     console=True,          # 保留控制台, 便于看采集/告警日志
     onefile=True,
+    uac_admin=True,        # 抓包/Security日志/处置需要管理员, 双击时请求UAC
     exclude_binaries=False,
     debug=False,
     bootloader_ignore_signals=False,

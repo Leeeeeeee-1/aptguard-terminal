@@ -5,4 +5,4 @@
 威胁IOC匹配、MITRE ATT&CK 映射、处置脚本生成。
 """
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"

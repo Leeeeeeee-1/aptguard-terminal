@@ -43,6 +43,9 @@ class DnsTracker(object):
         self.ip_domain_counts = {}  # ip -> {domain: 解析次数}, 用于reverse取主域名
         self.http_hosts = {}     # ip -> set(host header)
         self.max_domains = max_domains
+        self.TS_KEEP = 64
+        self.MAX_TS_SAMPLES = 500000
+        self._ts_count = 0
 
     # ------------------------------------------------------------------
     @staticmethod
@@ -72,13 +75,19 @@ class DnsTracker(object):
                            "count": 0, "nxdomain": 0, "types": Counter(),
                            "ips": set(), "txt": [], "first": ts, "last": ts,
                            "max_label_len": 0, "max_entropy": 0.0,
-                           "ts": deque(maxlen=512),   # 查询时序样本(供DNS心跳规律度判定)
+                           "ts": deque(maxlen=self.TS_KEEP),   # 查询时序样本(供DNS心跳规律度判定)
                            "max_txt_len": 0}         # 最大TXT响应长度(隧道载荷特征)
                     self.domains[qname] = rec
                 rec["count"] += 1
                 rec["last"] = max(rec["last"], ts)
                 rec["first"] = min(rec["first"], ts)
-                rec["ts"].append(ts)
+                buf = rec["ts"]
+                if len(buf) < self.TS_KEEP:
+                    if self._ts_count < self.MAX_TS_SAMPLES:
+                        buf.append(ts)
+                        self._ts_count += 1
+                else:
+                    buf.append(ts)
                 if rcode == 3:
                     rec["nxdomain"] += 1
                 rec["types"][QTYPE_NAMES.get(qtype, str(qtype))] += 1
@@ -134,6 +143,28 @@ class DnsTracker(object):
             if not doms:
                 doms = sorted(self.http_hosts.get(ip) or ())
             return doms[:limit]
+
+    def ip_domain_snapshot(self):
+        """IP -> 全部关联域名快照(不设limit, 供IOC全量匹配, 防攻击者用大量域名淹没IOC)。"""
+        with self.lock:
+            out = {}
+            for ip, cnt in self.ip_domain_counts.items():
+                out[ip] = list(cnt)
+            for ip, doms in self.ip_domains.items():
+                cur = out.setdefault(ip, [])
+                seen = set(cur)
+                for d in doms:
+                    if d not in seen:
+                        cur.append(d)
+                        seen.add(d)
+            for ip, hosts in self.http_hosts.items():
+                cur = out.setdefault(ip, [])
+                seen = set(cur)
+                for h in hosts:
+                    if h not in seen:
+                        cur.append(h)
+                        seen.add(h)
+            return out
 
     def reverse(self, ip):
         """IP -> 主域名。优先取解析次数最多者(共享CDN IP上更可能是真实服务),

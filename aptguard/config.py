@@ -61,6 +61,7 @@ DEFAULT_CONFIG = {
         "failed_max_events": 250,
         "proc_events_max": 150,
         "powershell_max": 100,
+        "rapid": False,
     },
     "whitelist_domains": [
         "windowsupdate.com", "microsoft.com", "windows.com",
@@ -71,7 +72,6 @@ DEFAULT_CONFIG = {
         "builtin_enrich": True,   # 内置轻量情报包内联富化(纯内存O(1), 应急默认开)
         "online_lookup": False,   # 默认关闭: 不向第三方外发任何IOC
         "provider": "vt",         # vt / otx
-        "api_key": "",            # 用户自备, 仅本地保存
         "cache_ttl": 86400,
     },
 }
@@ -105,6 +105,8 @@ class Config(object):
         _merge(self.data, disk)
         self.demo_iocs = {}  # 演示模式注入的IOC(不落盘)
         self._iocs_disk_cache = (None, None)  # (mtime, parsed) 避免每次分析都读盘
+        self._iocs_full_cache = (None, None)  # (mtime, normalized) IOC归一化缓存
+        self._ioc_meta_cache = (None, None)   # ((mtime,demo_sig), value->meta)
 
     def get(self, dotted, default=None):
         """config.get('analysis.beacon_max_cv')"""
@@ -127,6 +129,9 @@ class Config(object):
 
     # ------------------------------------------------------------ IOC
     IOC_KEYS = ("ips", "domains", "process_names", "file_hashes")
+    MAX_IOCS_PER_TYPE = 50000
+    MAX_IOC_TOTAL = 100000
+    MAX_IOC_VALUE = 512
 
     def iocs_stamp(self):
         """IOC 文件 mtime, 供上层缓存失效判断"""
@@ -144,6 +149,36 @@ class Config(object):
             return str(item.get("value") or item.get("ioc") or "").strip()
         return ""
 
+    @classmethod
+    def _normalize_ioc(cls, item, default_source="manual"):
+        """把IOC条目归一化并限制长度/类型, 防恶意feed塞超大对象。"""
+        d = {"value": "", "confidence": 50, "source": default_source,
+             "family": "", "expires": "", "tags": [], "note": ""}
+        if isinstance(item, str):
+            d["value"] = item.strip()
+        elif isinstance(item, dict):
+            d["value"] = cls._ioc_value(item)
+            try:
+                d["confidence"] = max(0, min(100, int(item.get("confidence", 50))))
+            except Exception:
+                d["confidence"] = 50
+            d["source"] = str(item.get("source") or default_source)[:32]
+            d["family"] = str(item.get("family") or "")[:80]
+            d["expires"] = str(item.get("expires") or "")[:10]
+            tags = item.get("tags") or []
+            if isinstance(tags, str):
+                tags = [tags]
+            if isinstance(tags, (list, tuple)):
+                d["tags"] = [str(x)[:32] for x in tags[:20]]
+            d["note"] = str(item.get("note") or "")[:200]
+        else:
+            return None
+        raw_value = str(d["value"] or "")
+        if len(raw_value) > cls.MAX_IOC_VALUE:
+            return None
+        d["value"] = raw_value
+        return d if d["value"] else None
+
     def _load_iocs_raw(self):
         stamp = self.iocs_stamp()
         if self._iocs_disk_cache[0] != stamp:
@@ -151,52 +186,56 @@ class Config(object):
                 stamp, load_json(str(self.iocs_path), None) or dict(DEFAULT_IOCS))
         return self._iocs_disk_cache[1]
 
-    def iocs_disk(self):
-        """磁盘上持久化的IOC(不含demo_iocs), 供feed导入合并基线使用,
-        避免演示数据被导入流程意外持久化。"""
-        disk = self._load_iocs_raw()
-        out = {}
+    def _disk_full(self):
+        """磁盘IOC归一化缓存(不含demo), 供展示/feed合并/索引共用。"""
+        stamp = self.iocs_stamp()
+        if self._iocs_full_cache[0] == stamp and self._iocs_full_cache[1] is not None:
+            return self._iocs_full_cache[1]
+        raw = self._load_iocs_raw()
+        today = time.strftime("%Y-%m-%d")
+        out, remaining = {}, self.MAX_IOC_TOTAL
         for key in self.IOC_KEYS:
             items = []
-            for item in list(disk.get(key) or []):
-                d = {"value": "", "confidence": 50, "source": "manual",
-                     "family": "", "expires": "", "tags": [], "note": ""}
-                if isinstance(item, str):
-                    d["value"] = item.strip()
-                elif isinstance(item, dict):
-                    d.update({k: v for k, v in item.items() if k in d})
-                    d["value"] = self._ioc_value(item)
-                if d["value"]:
-                    items.append(d)
+            for item in list(raw.get(key) or []):
+                d = self._normalize_ioc(item)
+                if not d:
+                    continue
+                if d["expires"] and d["expires"] < today:
+                    continue
+                items.append(d)
+                if len(items) >= self.MAX_IOCS_PER_TYPE or len(items) >= remaining:
+                    break
             out[key] = items
-        out["note"] = disk.get("note", DEFAULT_IOCS["note"])
+            remaining -= len(items)
+        out["note"] = str(raw.get("note") or DEFAULT_IOCS["note"])[:500]
+        self._iocs_full_cache = (stamp, out)
         return out
 
+    def iocs_disk(self):
+        """磁盘上持久化的IOC(不含demo_iocs), 供feed导入合并基线使用，
+        避免演示数据被导入流程意外持久化。"""
+        with self._lock:
+            disk = self._disk_full()
+            out = {k: list(disk.get(k) or []) for k in self.IOC_KEYS}
+            out["note"] = disk["note"]
+            return out
+
     def iocs_full(self):
-        """带元信息的IOC(供情报页展示/评分), 条目统一为 dict:
-        {value, confidence, source, family, expires, tags, note}。
-        过期条目(expires<今天)自动过滤。"""
-        disk = self._load_iocs_raw()
-        today = time.strftime("%Y-%m-%d")
-        out = {}
-        for key in self.IOC_KEYS:
-            items = []
-            for item in list(disk.get(key) or []) + list((self.demo_iocs or {}).get(key) or []):
-                d = {"value": "", "confidence": 50, "source": "manual",
-                     "family": "", "expires": "", "tags": [], "note": ""}
-                if isinstance(item, str):
-                    d["value"] = item.strip()
-                elif isinstance(item, dict):
-                    d.update({k: v for k, v in item.items() if k in d})
-                    d["value"] = self._ioc_value(item)
-                if not d["value"]:
-                    continue
-                if d["expires"] and str(d["expires"]) < today:
-                    continue  # 过期情报不参与研判
-                items.append(d)
-            out[key] = items
-        out["note"] = disk.get("note", DEFAULT_IOCS["note"])
-        return out
+        """带元信息的IOC(供情报页展示/评分), 条目统一为 dict。"""
+        with self._lock:
+            disk = self._disk_full()
+            today = time.strftime("%Y-%m-%d")
+            out, remaining = {}, self.MAX_IOC_TOTAL
+            for key in self.IOC_KEYS:
+                items = list(disk.get(key) or [])
+                for item in list((self.demo_iocs or {}).get(key) or []):
+                    d = self._normalize_ioc(item, "demo")
+                    if d and not (d["expires"] and d["expires"] < today):
+                        items.append(d)
+                out[key] = items[:min(self.MAX_IOCS_PER_TYPE, remaining)]
+                remaining -= len(out[key])
+            out["note"] = disk["note"]
+            return out
 
     def iocs(self):
         """兼容视图: {key: [值字符串, ...]}, 供分析器/研判器直接使用。"""
@@ -206,38 +245,50 @@ class Config(object):
             out["note"] = full["note"]
             return out
 
+    def _ioc_meta_index(self):
+        """value -> meta 的O(1)索引, 按mtime+demo版本失效。"""
+        demo = self.demo_iocs or {}
+        demo_sig = tuple(len(demo.get(k) or []) for k in self.IOC_KEYS)
+        stamp = self.iocs_stamp()
+        if self._ioc_meta_cache[0] == (stamp, demo_sig):
+            return self._ioc_meta_cache[1]
+        idx = {}
+        for key in self.IOC_KEYS:
+            for d in self.iocs_full()[key]:
+                idx[d["value"].lower()] = d
+        self._ioc_meta_cache = ((stamp, demo_sig), idx)
+        return idx
+
     def ioc_meta(self, value):
-        """按值查元信息(置信度/家族/来源), 供家族归属评分使用。"""
+        """按值查元信息(置信度/家族/来源), O(1)。"""
         with self._lock:
-            val = str(value or "").lower()
-            for key in self.IOC_KEYS:
-                for d in self.iocs_full()[key]:
-                    if d["value"].lower() == val:
-                        return d
-            return None
+            return self._ioc_meta_index().get(str(value or "").lower())
 
     def save_iocs(self, obj):
-        """保存IOC。接受旧格式(字符串数组)与新版对象数组, 原样保留元信息。"""
-        clean = {}
+        """保存IOC。接受旧格式与新版对象数组; 非法/超限返回False。"""
+        if not isinstance(obj, dict):
+            return False
+        clean, total = {}, 0
         for key in self.IOC_KEYS:
             items = obj.get(key) or []
             if isinstance(items, str):
                 items = [x.strip() for x in items.replace(",", "\n").splitlines()]
+            if not isinstance(items, (list, tuple)):
+                return False
             out = []
             for item in items:
-                if isinstance(item, dict):
-                    d = {k: item[k] for k in ("value", "confidence", "source",
-                                              "family", "expires", "tags", "note")
-                         if k in item}
-                    if self._ioc_value(d):
-                        out.append(d)
-                else:
-                    v = str(item).strip()
-                    if v:
-                        out.append(v)
+                d = self._normalize_ioc(item)
+                if not d:
+                    return False
+                out.append(d)
+                total += 1
+                if total > self.MAX_IOC_TOTAL or len(out) > self.MAX_IOCS_PER_TYPE:
+                    return False
             clean[key] = out
-        clean["note"] = obj.get("note", DEFAULT_IOCS["note"])
-        with self._lock:  # 防止并发保存互相覆盖
+        clean["note"] = str(obj.get("note") or DEFAULT_IOCS["note"])[:500]
+        with self._lock:
             ok = save_json(str(self.iocs_path), clean)
-            self._iocs_disk_cache = (None, None)  # 立即失效读缓存
+            self._iocs_disk_cache = (None, None)
+            self._iocs_full_cache = (None, None)
+            self._ioc_meta_cache = (None, None)
             return ok

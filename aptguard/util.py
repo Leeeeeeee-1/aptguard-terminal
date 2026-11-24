@@ -9,6 +9,7 @@ import os
 import platform
 import re
 import subprocess
+import tempfile
 import threading
 import time
 import xml.etree.ElementTree as ET
@@ -240,12 +241,29 @@ def load_json(path, default=None):
         return default
 
 
+def atomic_write_text(path, text, encoding="utf-8"):
+    """同目录安全临时文件 + os.replace, 避免固定.tmp被预占/符号链接攻击,
+    同时保证审计/清单写入崩溃时不会留下半截JSON。"""
+    path = str(path)
+    folder = os.path.dirname(path) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".aptguard-", suffix=".tmp", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding=encoding) as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except Exception:
+            pass
+
+
 def save_json(path, obj):
     try:
-        tmp = str(path) + ".tmp"
-        with open(tmp, "w", encoding="utf-8") as fh:
-            json.dump(obj, fh, ensure_ascii=False, indent=2)
-        os.replace(tmp, str(path))
+        atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2))
         return True
     except Exception:
         return False

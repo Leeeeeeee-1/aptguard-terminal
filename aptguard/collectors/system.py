@@ -68,15 +68,16 @@ def collect_all(config, iocs=None, table=None):
             out["error_%s" % name] = str(e)
             return fallback
 
+    rapid = bool(config.get("collect.rapid", False))
     with ThreadPoolExecutor(max_workers=4) as ex:
-        f_proc = ex.submit(_safe, "processes", processes.get_processes_connections,
+        f_proc = ex.submit(_safe, "processes",
+                           lambda: processes.get_processes_connections(rapid=rapid),
                            {"processes": [], "connections": [], "port_map": []})
         f_evt = ex.submit(_safe, "events", lambda: events.collect(config),
                           {"errors": []})
-        f_reg = ex.submit(_safe, "registry", registry.collect, {})
-        # 快扫模式: startup.collect 里的 Prefetch/防火墙/PS脚本块较慢且非核心,
+        f_reg = ex.submit(_safe, "registry", lambda: registry.collect(rapid=rapid), {})
+        # 快扫模式: startup.collect 里的 Prefetch/防火墙较慢且非核心,
         # 用轻量版只取启动文件夹/计划任务/WMI/hosts/用户。
-        rapid = bool(config.get("collect.rapid", False))
         f_sec = ex.submit(_safe, "startup",
                           (lambda: _startup_light() if rapid else startup.collect()), {})
         proc = f_proc.result()
@@ -112,11 +113,16 @@ def collect_all(config, iocs=None, table=None):
     if iocs and iocs.get("file_hashes"):
         wanted = {str(x).lower() for x in iocs["file_hashes"]}
         hit = []
+        hash_budget = 1024 * 1024 * 1024  # 单次取证最多哈希1GB, 防超大文件拖慢采集
         for p in (out.get("processes") or [])[:150]:
             path = p.get("path") or ""
             if not path or not os.path.isfile(path):
                 continue
             try:
+                size = os.path.getsize(path)
+                if size > 512 * 1024 * 1024 or size > hash_budget:
+                    continue
+                hash_budget -= size
                 import hashlib
                 h = hashlib.sha256()
                 with open(path, "rb") as fh:

@@ -1,6 +1,6 @@
 # APTGuard — 终端 APT 流量可视化分析与取证处置工具
 
-部署于 **Windows 7/8/10/11** 终端的单机防御性分析工具。自动抓取本机网络流量与系统取证数据（日志/注册表/启动项/进程），以**关系拓扑图**可视化访问与请求关系，自动研判 APT 攻击痕迹并生成**处置脚本**。
+部署于 **Windows 7/8/10/11** 终端的**临时应急取证工具**：疑似中病毒后，快速并行采集日志/注册表/进程，短时抓包，本地规则研判与情报富化，自动输出可归档报告；用完即可清理。全程默认离线，不依赖外部情报服务。
 
 > 仅用于授权范围内的安全检测与应急响应，请勿用于非法用途。
 
@@ -28,6 +28,24 @@
 | 报告 | 自包含 HTML 报告（拓扑图+告警+取证摘要+处置清单），可离线归档 |
 | IOC 管理 | 界面维护恶意 IP/域名/进程名/文件哈希，保存即时生效 |
 | **痕迹清理** | `clean.bat` / `python main.py --cleanup`: 停实例、删抓包/取证/缓存痕迹, 可选连工具一起卸载 |
+
+## 快速开始（感染主机应急，推荐）
+
+源码模式可双击 `incident.bat`；打包版可双击 `APTGuard-Incident.bat`（自动请求 UAC）。
+
+```bat
+python main.py --incident --duration 120
+```
+
+一键完成：**快采（跳过慢项）→ 抓包 120 秒 → 停止 → 本地情报富化 → 输出 HTML+JSON 报告 → 自动退出**。
+
+报告位置：
+- `data\incident_YYYYMMDD_HHMMSS.html`（可离线打开/交付）
+- `data\incident_YYYYMMDD_HHMMSS.json`（机器可读摘要、告警、攻击链）
+
+不抓包只采日志：`python main.py --rapid --no-capture`。
+
+应急模式强制关闭在线查询，**绝不外发 IOC**。
 
 ## 界面预览（演示模式）
 
@@ -78,6 +96,8 @@ python -m pip install --no-index --find-links=wheels/ -r requirements.txt
 ```bat
 :: 双击 run.bat 即可 —— 自动请求管理员权限(UAC弹窗点"是"), 自动补装缺失依赖
 run.bat
+:: 中毒应急: 双击 incident.bat —— 快采+抓包120秒+自动报告
+incident.bat
 ```
 
 安装成功后桌面会生成 **APTGuard** 快捷方式。
@@ -85,14 +105,16 @@ run.bat
 或命令行：
 
 ```bat
-python main.py                     正常模式：自动取证采集 + 开始抓包 + 打开界面
+python main.py                     正常模式：自动取证采集 + 持续抓包 + 打开界面
+python main.py --incident --duration 120   应急一键: 快采+120秒抓包+自动报告后退出
+python main.py --rapid             应急快扫: 精简采集, 规则全开
 python main.py --demo              演示模式（合成数据预览）
-python main.py --rapid             应急快扫: 精简采集(事件减量/跳过Prefetch与防火墙查询), 规则全开
 python main.py --pcap x.pcap       离线分析 pcap 文件
 python main.py --no-capture        不抓包，仅系统取证
 python main.py --collect-only      仅导出取证JSON后退出
 python main.py --cleanup           清理工具运行痕迹(停实例/删抓包与取证数据/清缓存)
 python main.py --import-intel x.json   导入离线情报feed(自动识别格式)
+python main.py --add-ioc domain=evil.com --ioc-family cobaltstrike --ioc-tags c2   快速沉淀现场IOC
 python main.py --iface "以太网"    指定网卡
 python main.py --port 8080         指定Web端口
 ```
@@ -127,6 +149,8 @@ python main.py --port 8080         指定Web端口
 | 清审计日志 / 仿冒系统进程 / 隐藏PS执行 | T1070.001 / T1036 / T1059.001 |
 
 ## 五、配置
+
+**本地配置不入库**：`config.json` / `iocs.json` 已加入 `.gitignore`，可能含 API Key 或客户 IOC；仓库只提供净化模板 `config.example.json` / `iocs.example.json`。首次运行缺失时自动使用内置默认值，`install.bat` / `run.bat` 会从模板创建。
 
 **config.json**（主要阈值）：
 
@@ -175,23 +199,25 @@ python main.py --port 8080         指定Web端口
   "file_hashes": ["<sha256/md5小写>"]
 }
 ```
-`confidence` 参与家族归属评分；`expires` 过期自动失效；`source != manual` 的条目给攻击链加成。
-界面"情报IOC"页可上传 feed 文件导入；在线查询默认关闭，开启需 `config.json` 配 `intel.online_lookup=true` + `api_key`。
+`confidence` 参与家族归属评分；`expires` 过期自动失效；`source != manual` 的条目给攻击链加成。界面“情报IOC”页可上传 feed 文件导入；现场发现新 IOC 可用 `--add-ioc` 快速沉淀，也可直接在页面编辑。
+
+在线查询默认关闭。应急模式（`--incident`）强制关闭。高级用户如需开启：配置 `intel.online_lookup=true`，API Key 通过环境变量 `APTGUARD_INTEL_API_KEY` 提供（**不要写进 config.json**）；查询必须 POST+CSRF，私网/内网 IOC 不外发，重定向被禁止。
 
 ## 六、数据与文件
 
 ```
 aptguard/
 ├── main.py                 入口
-├── config.json / iocs.json 配置与IOC
+├── config.example.json / iocs.example.json   净化模板(可入库)
+├── config.json / iocs.json 本地配置与IOC(已gitignore)
 ├── run.bat / install.bat   Windows 启动/安装
 ├── aptguard/               后端包(analyzer/collectors/web...)
 │   └── web/                界面(index/app/echarts本地文件)
 ├── captures/               运行时: 上传的pcap/演示pcap
-└── data/                   --collect-only 导出的取证JSON
+└── data/                   应急报告/取证JSON/处置审计(已gitignore)
 ```
 
-内存中流表上限 12 万条（LRU，活跃长连接优先保留）；pcap 导入不落库，重启即清。
+内存中流表上限 12 万条（LRU）；时间戳样本有**全局 50 万条预算**，单流每方向最多 128 条，DNS 时序最多 64 条/域且有全局预算——恶意短连接/DNS 泛洪无法再把内存放大到 GB 级。IOC 总数上限 10 万，域名匹配使用后缀索引（O(标签数)），不再线性扫描全部情报。
 
 ### 应急取证场景的快速富化（推荐用法）
 
@@ -199,13 +225,13 @@ aptguard/
 
 - **主判据是本地启发式规则**（DGA/心跳/隧道/仿冒进程/可疑路径等 33 条），完全离线自足，不依赖任何外部情报。
 - **内置轻量情报包** `aptguard/ir_intel.py`：少量已知 C2/矿池/远控指标写死在代码里（`MAL_DOMAINS`/`MAL_IPS`/`MAL_PROCS`/`DGA_TLDS`），纯内存 `O(1)` 查表，研判期一次遍历内联给告警打上家族/标签/置信度，实测 1 万次查询 ~4ms，不联网不读盘。
-  - 现场发现新 IOC，直接往这几个字典加一行即可，改完即生效；低信誉 TLD（`.xyz/.top/...`）仅作 30 分弱加成，不单独判恶意。
-  - 关闭开关：`config.json` → `intel.builtin_enrich=false`。
-- **重型功能按需**：在线查询（`intel.online_lookup`，默认关）、feed 导入、攻击链关联都是单独入口/页签，不进抓包→研判主路径，不影响扫描速度。
+- **现场 IOC 快速沉淀**：`--add-ioc` 或页面编辑写入本地 `iocs.json`，可带 `family/confidence/tags/source`；研判时自动富化并保留证据链，不需改代码、不需重启服务。
+- **家族归属是“疑似”而非定论**：多信号加权（情报标注 > 特征词 > 专属 TTP > 端口），通用 TTP 降噪；告警里能看到命中的具体来源与置信度。
+- **重型功能按需**：在线查询（默认关，应急模式强制关）、feed 导入、攻击链关联都是单独入口/页签，不进抓包→研判主路径。
 - **快扫描**：
-  - 抓包热路径无锁回调、增量统计、Top-N 堆选择；研判结果 8s 缓存。情报富化只在缓存失效时跑，不占逐包开销。
-  - 系统取证四路（进程/事件/注册表/启动项）并行，总耗时≈最慢一路而非累加（`--rapid` 下实测 0.3s vs 串行 0.9s）。
-  - `python main.py --rapid` 应急快扫：事件条数减量、跳过 Prefetch 枚举与防火墙查询等慢项，**检测规则全开**，快速出结果。
+  - 抓包热路径无锁回调、增量统计、Top-N 堆选择；研判结果 8s 缓存。
+  - 系统取证四路并行；`--rapid` 跳过 wmic、PowerShell 脚本块、Sysmon、Prefetch、防火墙查询等慢项，缩短 reg 递归超时，**检测规则全开**。
+  - pcap 上传上限 256MB、feed 上限 10MB、IOC 上限 10 万、哈希总量预算 1GB。
 
 `captures/`、`data/` 为运行时目录（已加入 `.gitignore`，演示 pcap 缺失时自动重建）。
 
@@ -215,7 +241,7 @@ aptguard/
 python -m unittest discover -s tests -v
 ```
 
-47 例回归测试，覆盖：处置参数校验（IP/账户/WMI名）、处置脚本注入防护（bat/ps1）、检测模型（出站外传/低速分片/DNS心跳/短标签隧道/大TXT/时间窗横向/纵向/SYN扫描/DGA熵/非工作时间登录）、误报抑制（快速DNS轮询/CDN短子域/瞬时突发上传/被扫描误报为主动扫描）、漏报修复（共享IP上非主域名的IOC域名）、规则交叉去重（同目标多会话合并）、家族评分与抗污染、IOC元信息/过期、feed解析与demo隔离、情报隐私拦截、内置轻量富化、攻击链关联、并行采集与快扫模式、缓存失效、热路径统计。不依赖 Windows/Npcap，在任意平台可跑。
+60 例回归测试，覆盖：处置参数校验与脚本注入防护、检测模型与误报/漏报修复、规则去重、家族评分与抗污染、IOC 元信息/过期/数量上限/索引、feed 解析与 demo 隔离、情报隐私与 POST+CSRF、内置/本地情报富化、攻击链、并行采集与快扫、流量/DNS 样本预算、应急报告导出、安全响应头、非回环访问 token、原子写与审计限长。不依赖 Windows/Npcap，在任意平台可跑。
 
 ## 七、常见问题
 
@@ -225,13 +251,13 @@ python -m unittest discover -s tests -v
 | 界面提示 scapy 不可用 | `pip install scapy==2.5.1`，Win7 确认 Python 3.8 |
 | Security 日志为空 | 非管理员运行，或审计策略未开启（`secpol.msc` → 审核登录事件） |
 | 进程归属为空 | 进程归属来自 netstat 采样，实时抓包时每10秒关联一次；pcap 离线导入无此数据 |
-| pip 安装超时(Win7) | 使用清华镜像并加 `--trusted-host`，或离线 wheel 安装 |
+| pip 安装超时(Win7) | 使用清华镜像；若证书过期请先修复系统时间/根证书，不要用 --trusted-host 关闭校验；或离线 wheel 安装 |
 | 杀毒软件告警 | 工具调用 reg/wevtutil/netsh 属取证常规操作，加入信任目录即可 |
 
 ## 八、说明
 
 - 本工具为**主机侧**分析：拓扑中的"本机"即部署终端；多终端场景可分别部署，统一在 SOC 侧汇总报告。
-- 所有分析在本地完成，不上传任何数据；如需集中上报，可将 `data/` 与生成的报告归档至内网平台。
+- 默认与应急模式所有分析在本地完成，不上传任何数据；仅高级用户显式开启在线查询时才发送指定公网 IOC。集中上报可手动归档 `data/` 与报告到内网平台。
 
 ## 九、打包为 Windows 可执行程序
 
@@ -240,13 +266,23 @@ python -m unittest discover -s tests -v
 ```bat
 :: 在 Windows 上, 项目目录执行:
 build.bat
-:: 输出: dist\APTGuard-green-win.zip (绿色版, 解压双击 APTGuard.exe)
-::       dist\APTGuard\             (未压缩目录, 可直接分发)
+:: 输出: dist\APTGuard.exe          单文件程序
+::       dist\APTGuard-green-win.zip 绿色版(含净化config/iocs)
+::       dist\release\              zip源目录
 ```
 
-- 打包配置 `APTGuard.spec`：**onefile 单文件 exe**（复用 zcode/PTA 项目成熟模式：`EXE(..., a.binaries, a.zipfiles, a.datas, [], onefile=True)`），内置 `web/`（含 ECharts）、`config.json`、`iocs.json`；`hiddenimports` 按静态 import 闭包逐模块显式列出（含 scapy.layers.* 动态加载与函数级惰性导入），避免"源码绿/exe 假绿"；排除 numpy/pandas 等无用重依赖，未启用 UPX（避免杀软误报）。
-- 产物：`dist\APTGuard.exe`（单文件）+ `dist\APTGuard-green-win.zip`（绿色版，含可改的 config/iocs）。
+- 打包配置 `APTGuard.spec`：**onefile 单文件 exe**（复用 zcode/PTA 项目成熟模式），内置 `web/`（含 ECharts）与**净化模板**；`hiddenimports` 按静态 import 闭包逐模块显式列出，排除 numpy/pandas 等重依赖，未启用 UPX。
+- **安全打包**：`build.bat` 只从 `config.example.json` / `iocs.example.json` 生成 `.packaged/`，绝不读取工作区的 `config.json` / `iocs.json`；API Key 不进入包，客户 IOC 不进入包。
+- 产物：`dist\APTGuard.exe` + `dist\APTGuard-green-win.zip`。
 - 冻结后路径已适配：配置/IOC/抓包/审计落在 **exe 同目录**（可写），前端资源在包内只读区——见 `aptguard/config.py` 的 `sys.frozen` 分支。
 - 前置条件：**实时抓包需目标机装 Npcap**；离线 pcap 分析与系统取证不需要。
-- 如需 `setup.exe` 安装包：安装 Inno Setup 后编译 `installer.iss`（输出到 `dist/APTGuard-setup-1.1.0.exe`）；普通应急取证推荐绿色版 zip，用完即删、不留安装痕迹。
-- 打包在 Win7 上请用 Python 3.8.10 + `pyinstaller>=5,<6`（脚本已限制）；Win10/11 可用更新版本。
+- 如需 `setup.exe` 安装包：安装 Inno Setup 后编译 `installer.iss`（输出到 `dist/APTGuard-setup-1.2.0.exe`）；普通应急取证推荐绿色版 zip，用完即删、不留安装痕迹。
+- Win7 请用 Python 3.8.10 + PyInstaller 5.x；Python 3.11+ 构建机自动使用 PyInstaller 6.x（脚本按版本选择）。
+
+## 十、安全默认值
+
+- Web 默认只监听 `127.0.0.1`；非回环监听会生成访问 token，必须用带 token 的 URL 换取 HttpOnly cookie 后才能访问 API。
+- 所有写接口要求 CSRF token；在线查询额外要求 POST，且应急模式强制关闭。
+- pcap/feed/JSON 上传有大小上限；IOC 数量与单值长度受限；审计参数限长并原子写入。
+- 隔离目录/文件在 Windows 上移除继承权限，仅 Administrators/SYSTEM 可访问，防止“.quar”恶意 PE 仍被执行。
+- `config.json` / `iocs.json` / `data/` / `captures/` 均不入库；分发包使用净化模板。

@@ -58,9 +58,9 @@ def lookup(kind, value):
     return None
 
 
-def enrich_finding(f):
-    """把内置情报查表结果并入告警的 intel/tags(研判期调用, 不进热路径)。
-    只加成不覆盖: 用户自定义情报(confidence更高)优先。"""
+def enrich_finding(f, config=None):
+    """把内置情报 + 本地IOC元信息并入告警(研判期调用, 不进热路径)。
+    返回的证据链可解释“为什么命中”; 本地高置信度情报可覆盖内置弱线索。"""
     intel = f.get("intel") or {}
     hits = []
     # 进程名考虑路径 basename
@@ -71,19 +71,37 @@ def enrich_finding(f):
             val = os.path.basename(str(v)) if kind == "process" else v
             m = lookup(kind, val)
             if m:
-                hits.append(m)
+                hits.append(dict(m, indicator=str(v)))
+            if config is not None:
+                try:
+                    meta = config.ioc_meta(val)
+                except Exception:
+                    meta = None
+                if meta and (meta.get("family") or meta.get("tags")):
+                    hits.append({"family": str(meta.get("family") or ""),
+                                 "tags": list(meta.get("tags") or []),
+                                 "confidence": int(meta.get("confidence") or 50),
+                                 "source": str(meta.get("source") or "manual"),
+                                 "indicator": str(v)})
     if not hits:
         return f
-    fams = sorted({m["family"] for m in hits if m["family"]})
+    # 取最高置信度家族作为主家族, 全部来源写入证据链
+    ranked = sorted(hits, key=lambda m: -int(m.get("confidence") or 0))
+    fams = sorted({m["family"] for m in hits if m.get("family")})
     tags = sorted({t for m in hits for t in (m.get("tags") or [])})
-    conf = max(m.get("confidence", 0) for m in hits)
-    # tags 写回告警顶层, 供前端/家族关联使用
+    conf = max(int(m.get("confidence") or 0) for m in hits)
     ftags = f.setdefault("tags", [])
     for t in tags:
         if t not in ftags:
             ftags.append(t)
-    intel["builtin_family"] = fams[0] if fams else ""
+    intel["builtin_family"] = (ranked[0].get("family") or (fams[0] if fams else ""))
     intel["builtin_confidence"] = conf
     intel["builtin_tags"] = tags
+    intel["enrichment"] = [
+        {"indicator": m.get("indicator", ""), "source": m.get("source", "builtin"),
+         "family": m.get("family", ""), "tags": m.get("tags", []),
+         "confidence": m.get("confidence", 0)}
+        for m in ranked[:8]
+    ]
     f["intel"] = intel
     return f

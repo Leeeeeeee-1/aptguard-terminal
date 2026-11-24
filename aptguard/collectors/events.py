@@ -210,7 +210,10 @@ def collect(config):
 
     workers = [_collect_logons, _collect_failed, _collect_services,
                _collect_new_users, _collect_groups, _collect_audit,
-               _collect_proc, _collect_ps, _collect_sysmon]
+               _collect_proc]
+    # 快扫跳过PowerShell脚本块/Sysmon探测(慢且非核心); 完整模式保留
+    if not bool(cfg.get("rapid", False)):
+        workers += [_collect_ps, _collect_sysmon]
     with ThreadPoolExecutor(max_workers=min(8, len(workers))) as ex:
         parts = list(ex.map(_safe, workers))
     for p in parts:

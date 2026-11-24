@@ -41,7 +41,8 @@
     "logon_max_events": 250,
     "failed_max_events": 250,
     "proc_events_max": 150,
-    "powershell_max": 100
+    "powershell_max": 100,
+    "rapid": false
   },
   "whitelist_domains": [
     "windowsupdate.com",
@@ -57,7 +58,6 @@
     "builtin_enrich": true,
     "online_lookup": false,
     "provider": "vt",
-    "api_key": "",
     "cache_ttl": 86400
   }
 }

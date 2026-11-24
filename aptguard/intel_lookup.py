@@ -9,10 +9,12 @@
 """
 import ipaddress
 import json
+import os
 import re
 import time
 import urllib.parse
 import urllib.request
+from urllib.request import HTTPRedirectHandler
 
 from .util import load_json, save_json
 from .config import DATA_DIR
@@ -20,11 +22,21 @@ from . import intel
 
 CACHE_PATH = DATA_DIR / "intel_cache.json"
 DEFAULT_TTL = 86400  # 24h
+MAX_RESPONSE = 2 * 1024 * 1024
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    """禁止重定向: 防止第三方API跳转时把x-apikey/OTX key转发到其他主机。"""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect())
 
 
 def is_sensitive(value):
     """私网/回环/保留IP或内网域名 -> 不应外发。"""
-    v = str(value or "").strip().lower()
+    v = str(value or "").strip().lower().rstrip(".")  # 去掉DNS尾点, 防service.local.绕过
     try:
         a = ipaddress.ip_address(v)
         if a.is_private or a.is_loopback or a.is_link_local or a.is_reserved or a.is_multicast:
@@ -63,8 +75,11 @@ def _cache_put(key, data):
 
 def _http_json(url, headers=None, timeout=12):
     req = urllib.request.Request(url, headers=headers or {})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8", "replace"))
+    with _OPENER.open(req, timeout=timeout) as resp:
+        raw = resp.read(MAX_RESPONSE + 1)
+    if len(raw) > MAX_RESPONSE:
+        raise ValueError("intel response too large")
+    return json.loads(raw.decode("utf-8", "replace"))
 
 
 def lookup(ioc_type, value, config):
@@ -90,7 +105,8 @@ def lookup(ioc_type, value, config):
         result["error"] = "在线查询未开启(配置 intel.online_lookup=true 后可用)"
         return result
 
-    key = "%s:%s" % (ioc_type, val.lower())
+    provider = str(cfg.get("provider", "vt")).lower()
+    key = "%s:%s:%s" % (provider, ioc_type, val.lower())
     ttl = int(cfg.get("cache_ttl", DEFAULT_TTL))
     cached = _cache_get(key, ttl)
     if cached is not None:
@@ -98,8 +114,8 @@ def lookup(ioc_type, value, config):
         result["data"] = cached
         return result
 
-    provider = str(cfg.get("provider", "vt")).lower()
-    api_key = str(cfg.get("api_key") or "")
+    # 环境变量优先, 避免密钥写入受版本控制的config.json
+    api_key = str(os.environ.get("APTGUARD_INTEL_API_KEY") or cfg.get("api_key") or "")
     if not api_key:
         result["error"] = "未配置 intel.api_key, 仅提供跳转链接"
         return result
@@ -115,19 +131,17 @@ def lookup(ioc_type, value, config):
             attrs = (d.get("data") or {}).get("attributes") or {}
             stats = attrs.get("last_analysis_stats") or {}
             result["data"] = {
-                "malicious": stats.get("malicious", 0),
-                "suspicious": stats.get("suspicious", 0),
-                "total": sum(stats.values()) or 1,
+                "malicious": int(stats.get("malicious", 0) or 0),
+                "suspicious": int(stats.get("suspicious", 0) or 0),
+                "total": max(1, sum(int(v or 0) for v in stats.values())),
                 "reputation": attrs.get("reputation"),
-                "tags": attrs.get("tags") or [],
+                "tags": [str(x)[:64] for x in (attrs.get("tags") or [])[:20]],
             }
         elif provider == "otx":
             t = {"ips": "IPv4", "domains": "Domain", "file_hashes": "FileHash"}.get(ioc_type, "")
             url = "https://otx.alienvault.com/api/v1/indicators/%s/%s/general" % (
                 urllib.parse.quote(t, safe=""), urllib.parse.quote(val, safe=""))
-            req = urllib.request.Request(url, headers={"X-OTX-API-KEY": api_key})
-            with urllib.request.urlopen(req, timeout=12) as resp:
-                d = json.loads(resp.read().decode("utf-8", "replace"))
+            d = _http_json(url, {"X-OTX-API-KEY": api_key})
             pulses = d.get("fullpulses") or []
             result["data"] = {
                 "pulse_count": len(pulses),

@@ -13,17 +13,17 @@ PS_PROC_CMD = ("Get-CimInstance Win32_Process 2>$null | "
                "ConvertTo-Json -Compress }")
 
 
-def get_processes_connections():
+def get_processes_connections(rapid=False):
     """返回 {processes:[], connections:[], port_map:[(proto,lport,pid,name)]}"""
     if IS_WINDOWS:
-        return _collect_windows()
+        return _collect_windows(rapid=rapid)
     try:
         return _collect_psutil()
     except Exception:
         return {"processes": [], "connections": [], "port_map": []}
 
 
-def _collect_windows():
+def _collect_windows(rapid=False):
     pid_info = {}
     # 1) 进程名与PID
     rc, out = run_cmd(["tasklist", "/fo", "csv", "/nh"], timeout=30)
@@ -32,7 +32,7 @@ def _collect_windows():
             if len(row) >= 2 and row[1].strip().isdigit():
                 pid_info[int(row[1])] = {"name": row[0].strip(), "path": "", "cmdline": ""}
     # 2) 路径与命令行(优先 wmic, 新版系统用 PowerShell)
-    for row in _proc_details():
+    for row in _proc_details(rapid=rapid):
         try:
             pid = int(row.get("ProcessId") or 0)
         except Exception:
@@ -65,23 +65,24 @@ def _collect_windows():
             "port_map": list(port_map)}
 
 
-def _proc_details():
-    """获取进程路径/命令行: wmic 优先, 失败用 PowerShell"""
+def _proc_details(rapid=False):
+    """获取进程路径/命令行: 快扫跳过wmic(慢且新版系统已弃用), 直接PowerShell。"""
     import json
-    rc, out = run_cmd(["wmic", "process", "get", "ProcessId,Name,ExecutablePath,CommandLine",
-                       "/format:csv"], timeout=45)
     rows = []
-    if rc == 0 and out.strip():
-        lines = [l for l in out.splitlines() if l.strip()]
-        if len(lines) >= 2:
-            try:
-                reader = csv.DictReader(lines)
-                rows = [dict(r) for r in reader]
-                return rows
-            except Exception:
-                pass
+    if not rapid:
+        rc, out = run_cmd(["wmic", "process", "get", "ProcessId,Name,ExecutablePath,CommandLine",
+                           "/format:csv"], timeout=45)
+        if rc == 0 and out.strip():
+            lines = [l for l in out.splitlines() if l.strip()]
+            if len(lines) >= 2:
+                try:
+                    reader = csv.DictReader(lines)
+                    rows = [dict(r) for r in reader]
+                    return rows
+                except Exception:
+                    pass
     rc, out = run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command",
-                       PS_PROC_CMD], timeout=60)
+                       PS_PROC_CMD], timeout=30 if rapid else 60)
     if rc == 0 and out.strip().startswith(("{", "[")):
         try:
             data = json.loads(out)

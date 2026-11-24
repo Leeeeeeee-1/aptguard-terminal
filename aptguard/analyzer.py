@@ -25,6 +25,20 @@ def _flow_interval_stats(ts_sorted):
     return mean, cv, len(deltas)
 
 
+def _ioc_domain_match(domain, ioc_set):
+    """域名后缀O(标签数)匹配: 从完整域名逐级向上查IOC集合。
+    旧版对每条流线性扫描全部IOC, 5万IOC时1000域名需6秒。"""
+    d = str(domain or "").lower().rstrip(".")
+    if not d:
+        return None
+    parts = d.split(".")
+    for i in range(len(parts)):
+        suffix = ".".join(parts[i:])
+        if suffix in ioc_set:
+            return suffix
+    return None
+
+
 def analyze(table, dns, config, iocs):
     """对会话表做网络侧威胁分析; 返回 findings 列表(并对流打tag)"""
     findings = []
@@ -32,11 +46,24 @@ def analyze(table, dns, config, iocs):
     whitelist = config.get("whitelist_domains", [])
     beacon_ports_black = set(config.get("beacon_port_blacklist", []))
     ioc_ips = {str(x).lower() for x in iocs.get("ips", [])}
-    ioc_domains = [str(x).lower() for x in iocs.get("domains", [])]
+    ioc_domains = {str(x).lower().rstrip(".") for x in iocs.get("domains", []) if str(x).strip()}
 
     with table.lock:
         flows = list(table.flows.values())
         host_ips = set(table.host_ips)
+
+    # 预计算 IP -> 命中的IOC域名(全量, 不设30条上限), 每条流只做O(1)查询。
+    # 攻击者无法再用"在同一IP下解析更多正常域名"把IOC挤出前30名。
+    ip_ioc_hits = {}
+    if ioc_domains:
+        for ip, doms in dns.ip_domain_snapshot().items():
+            hits = []
+            for dom in doms:
+                m = _ioc_domain_match(dom, ioc_domains)
+                if m:
+                    hits.append((dom, m))
+            if hits:
+                ip_ioc_hits[ip] = hits
 
     # 参考时间: 取捕获内最新报文时间(离线pcap用捕获末端, 实时用当前),
     # 供横向/纵向扫描的滑动时间窗使用
@@ -49,6 +76,10 @@ def analyze(table, dns, config, iocs):
         host = dns.reverse(rip)
         f["hostname"] = host
         dst_lo = rip.lower()
+        outbound = f["src_ip"] in host_ips and f["dst_ip"] not in host_ips
+        inbound = f["dst_ip"] in host_ips and f["src_ip"] not in host_ips
+        action_type = "block_ip_in" if inbound else "block_ip_out"
+        direction_cn = "入站" if inbound else "出站"
         if dst_lo in ioc_ips or f["src_ip"].lower() in ioc_ips:
             _tag(f, "IOC")
             f["ioc"] = True
@@ -57,18 +88,13 @@ def analyze(table, dns, config, iocs):
                 description="该IP存在于IOC名单, 直接判定恶意通信",
                 evidence=["方向: %s:%s -> %s:%s (%s)" % (f["src_ip"], f["src_port"], rip, f.get("remote_port") or f["dst_port"], f["proto"]),
                           "进程: %s  流量: %s / %s包" % (f["process"] or "未知", human_bytes(f["bytes"]), f["packets"])],
-                recommendation="立即在防火墙封禁该IP并阻断进程联网, 开展主机排查。",
-                commands=["netsh advfirewall firewall add rule name=\"APTDeny_%s\" dir=out action=block remoteip=%s" % (rip, rip)],
-                actions=[_act("block_ip_out", "封禁IOC地址 %s 出站" % rip, ip=rip)],
+                recommendation="在防火墙按实际方向封禁该IP并开展主机排查。",
+                commands=["netsh advfirewall firewall add rule name=\"APTDeny_%s\" dir=%s action=block remoteip=%s" % (rip, "in" if inbound else "out", rip)],
+                actions=[_act(action_type, "封禁IOC地址 %s %s" % (rip, direction_cn), ip=rip)],
                 intel={"ips": [rip], "domains": [host] if host else []}))
-        # 共享CDN/云IP上恶意域名往往不是主域名(reverse只取解析最多者),
-        # 必须检查该IP关联的全部域名, 否则漏报。命中的域名合并为一条告警避免刷屏。
-        hits = []
-        for dom in dns.domains_for_ip(rip):
-            m = domain_suffix_match(dom, ioc_domains)
-            if m:
-                hits.append((dom, m))
-        hit_dom = domain_suffix_match(host, ioc_domains)
+        # 共享CDN/云IP上恶意域名往往不是主域名, 使用预计算的全量命中结果。
+        hits = ip_ioc_hits.get(rip) or []
+        hit_dom = _ioc_domain_match(host, ioc_domains)
         if hit_dom and not hits:
             hits.append((host, hit_dom))
         if hits:
@@ -83,8 +109,8 @@ def analyze(table, dns, config, iocs):
                           "命中IOC域名: %s" % ", ".join(dom_list[:5]),
                           "进程: %s" % (f["process"] or "未知")],
                 recommendation="封禁该域名解析与对应IP, 排查解析来源进程。",
-                commands=["netsh advfirewall firewall add rule name=\"APTDeny_%s\" dir=out action=block remoteip=%s" % (rip, rip)],
-                actions=[_act("block_ip_out", "封禁IOC域名对应IP %s" % rip, ip=rip)],
+                commands=["netsh advfirewall firewall add rule name=\"APTDeny_%s\" dir=%s action=block remoteip=%s" % (rip, "in" if inbound else "out", rip)],
+                actions=[_act(action_type, "封禁IOC域名对应IP %s %s" % (rip, direction_cn), ip=rip)],
                 intel={"ips": [rip], "domains": dom_list[:5]}))
 
     # ------------------------------------------------ C2 心跳(beacon)
@@ -94,6 +120,8 @@ def analyze(table, dns, config, iocs):
         rport = f.get("remote_port") or f["dst_port"]
         if not rip or rip in host_ips:
             continue  # 只看出站/目的为远端
+        if f["src_ip"] not in host_ips:
+            continue  # 本机作为服务端的规律响应不是C2回连
         # 按进程分组: 多进程同时连同一目标时, 混合时间戳会拉高CV导致漏报。
         # 进程归属用进程名(PID可能变), 无归属时归到空组仍聚合。
         groups[(f["proto"], rip, rport, f.get("process") or "")].append(f)
@@ -142,12 +170,11 @@ def analyze(table, dns, config, iocs):
     for f in flows:
         rip = f.get("remote_ip") or f["dst_ip"]
         rport = f.get("remote_port") or f["dst_port"]
-        lip = f.get("local_ip")
         # 时间窗: 只统计窗口内活跃的会话, 避免长捕获期累积误报
         if f["last"] < t_ref - window:
             continue
-        # 本机发起(remote_ip有效且非本机) + 目标是内网 = 横向
-        if lip in host_ips and rip and is_private_ip(rip) and rip not in host_ips:
+        # 本机发起(源IP是本机) + 目标是内网 = 横向
+        if f["src_ip"] in host_ips and rip and is_private_ip(rip) and rip not in host_ips:
             lateral_groups[(f["proto"], rport)].add(rip)
             lateral_bytes[(f["proto"], rport)] += f["bytes"]
         # 标注横向相关端口
@@ -238,11 +265,10 @@ def analyze(table, dns, config, iocs):
     exfil_min = int(thr.get("exfil_bytes", 104857600))
     big_exfil_ips = set()  # 已报单会话大流量的目标, 供低速外传去重
     for f in flows:
-        lip = f.get("local_ip")
         rip = f.get("remote_ip") or f["dst_ip"]
         rport = f.get("remote_port") or f["dst_port"]
         out_bytes = f.get("bytes_out", 0)
-        if lip in host_ips and rip and out_bytes >= exfil_min:
+        if f["src_ip"] in host_ips and f["dst_ip"] not in host_ips and rip and out_bytes >= exfil_min:
             big_exfil_ips.add(rip)
             host = dns.reverse(rip)
             findings.append(finding(
@@ -267,9 +293,8 @@ def analyze(table, dns, config, iocs):
     agg_min_span = float(thr.get("agg_exfil_min_span", 60))  # 最短跨度(秒), 排除瞬时突发上传
     agg_by_dst = defaultdict(lambda: {"out": 0, "flows": 0, "first": 0.0, "last": 0.0, "ports": set()})
     for f in flows:
-        lip = f.get("local_ip")
         rip = f.get("remote_ip") or f["dst_ip"]
-        if lip not in host_ips or not rip or rip in host_ips:
+        if f["src_ip"] not in host_ips or f["dst_ip"] in host_ips or not rip or rip in host_ips:
             continue
         if f["last"] < t_ref - window:  # 只看窗口内会话
             continue
@@ -313,7 +338,7 @@ def analyze(table, dns, config, iocs):
     if config.get("intel.builtin_enrich", True):
         from .ir_intel import enrich_finding
         for f in findings:
-            enrich_finding(f)
+            enrich_finding(f, config)
     return findings
 
 

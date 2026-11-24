@@ -87,7 +87,7 @@ def _reg_recursive_value(path, value_name, timeout=60):
     return res
 
 
-def collect():
+def collect(rapid=False):
     out = {"run_keys": [], "winlogon": {}, "lsa": {}, "ifeo": [],
            "service_dlls": [], "autologon": {}}
     if not IS_WINDOWS:
@@ -126,13 +126,13 @@ def collect():
                     x for x in re.split(r"[\s]+", data) if x]
 
     # ------------------------------------------------ IFEO Debugger 劫持(单条递归查询)
-    for sk, data in _reg_recursive_value(IFEO_PATH, "Debugger", timeout=40):
+    for sk, data in _reg_recursive_value(IFEO_PATH, "Debugger", timeout=15 if rapid else 40):
         out["ifeo"].append({"key": os.path.basename(sk),
                             "data": data,
                             "reg_path": sk})
 
     # ------------------------------------------------ 服务 ServiceDll(单条递归查询)
-    for sk, data in _reg_recursive_value(SERVICES_PATH, "ServiceDll", timeout=60):
+    for sk, data in _reg_recursive_value(SERVICES_PATH, "ServiceDll", timeout=20 if rapid else 60):
         out["service_dlls"].append({
             "key": os.path.basename(sk.rsplit("\\", 1)[0]),
             "data": data,

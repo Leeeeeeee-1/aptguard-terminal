@@ -2,6 +2,8 @@
 chcp 936 >nul
 title APTGuard 安装
 cd /d "%~dp0"
+if not exist config.json copy /Y config.example.json config.json >nul
+if not exist iocs.json copy /Y iocs.example.json iocs.json >nul
 
 where python >nul 2>nul
 if %errorlevel% neq 0 (
@@ -12,7 +14,7 @@ if %errorlevel% neq 0 (
 )
 
 echo [1/3] 安装 Python 依赖(使用清华镜像)...
-python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple --trusted-host pypi.tuna.tsinghua.edu.cn
+python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 if %errorlevel% neq 0 (
     echo [!] 依赖安装失败, 请检查网络。离线安装方式见 README.md。
     pause
@@ -33,7 +35,9 @@ if %errorlevel% neq 0 (
 
 echo.
 echo [3/3] 创建桌面快捷方式...
-powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\APTGuard.lnk');$s.TargetPath='%~dp0run.bat';$s.WorkingDirectory='%~dp0';$s.Save()" >nul 2>nul
+set "APTGUARD_DIR=%~dp0"
+set "APTGUARD_RUN=%~dp0run.bat"
+powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\APTGuard.lnk');$s.TargetPath=$env:APTGUARD_RUN;$s.WorkingDirectory=$env:APTGUARD_DIR;$s.Save()" >nul 2>nul
 
 echo.
 echo [OK] 安装完成! 使用方法:

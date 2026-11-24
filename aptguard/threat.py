@@ -455,7 +455,7 @@ def analyze_system(system, iocs, config):
     if config.get("intel.builtin_enrich", True):
         from .ir_intel import enrich_finding
         for f in findings:
-            enrich_finding(f)
+            enrich_finding(f, config)
     return findings
 
 

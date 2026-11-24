@@ -11,6 +11,7 @@
 导入策略: 增量合并(保留手工条目), 带 source/confidence/expires/tags 元信息。
 """
 import json
+import os
 import re
 import time
 
@@ -22,6 +23,8 @@ DOMAIN = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?"
 SHA = re.compile(r"^[a-f0-9]{32}$|^[a-f0-9]{40}$|^[a-f0-9]{64}$", re.I)
 
 CONF = {"abuse_ch": 85, "otx": 75, "misp": 80, "stix": 80, "plain": 50}
+MAX_FEED_IOCS = 50000
+MAX_FEED_BYTES = 10 * 1024 * 1024
 
 
 def classify(value):
@@ -43,13 +46,18 @@ def _expires(days=180):
 def _add(out, key, value, source, confidence=None, family="", tags=None):
     if not key or not value:
         return
+    if sum(len(v) for v in out.values()) >= MAX_FEED_IOCS:
+        return
+    val = str(value).strip().lower()[:512]
+    if not val:
+        return
     out.setdefault(key, []).append({
-        "value": str(value).strip().lower(),
+        "value": val,
         "confidence": confidence if confidence is not None else CONF.get(source, 50),
         "source": source,
-        "family": family,
+        "family": str(family or "")[:80],
         "expires": _expires(),
-        "tags": list(tags or []),
+        "tags": [str(x)[:32] for x in list(tags or [])[:20]] if isinstance(tags, (list, tuple)) else [],
         "note": "feed:%s" % source,
     })
 
@@ -157,7 +165,12 @@ def merge_into(existing, parsed, dedup=True):
 
 def load_feed(path, fmt="auto"):
     """从文件读取并解析。fmt='auto' 按扩展名/内容嗅探。"""
-    raw = open(path, "r", encoding="utf-8", errors="replace").read()
+    if os.path.getsize(path) > MAX_FEED_BYTES:
+        raise ValueError("feed超过10MB上限")
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        raw = fh.read(MAX_FEED_BYTES + 1)
+    if len(raw) > MAX_FEED_BYTES:
+        raise ValueError("feed超过10MB上限")
     if fmt == "auto":
         low = path.lower()
         if low.endswith((".csv", ".txt")):
