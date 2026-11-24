@@ -230,3 +230,20 @@ python -m unittest discover -s tests -v
 
 - 本工具为**主机侧**分析：拓扑中的"本机"即部署终端；多终端场景可分别部署，统一在 SOC 侧汇总报告。
 - 所有分析在本地完成，不上传任何数据；如需集中上报，可将 `data/` 与生成的报告归档至内网平台。
+
+## 九、打包为 Windows 可执行程序
+
+当前仓库是源码，需**在 Windows 机器上**打包（PyInstaller 不支持 macOS 交叉编译）。项目内已附一键脚本：
+
+```bat
+:: 在 Windows 上, 项目目录执行:
+build.bat
+:: 输出: dist\APTGuard-green-win.zip (绿色版, 解压双击 APTGuard.exe)
+::       dist\APTGuard\             (未压缩目录, 可直接分发)
+```
+
+- 打包配置 `APTGuard.spec`：`onedir` 模式（启动快，无需每次解压），内置 `web/`（含 ECharts）、`config.json`、`iocs.json`；排除 numpy/pandas 等无用重依赖，未启用 UPX（避免杀软误报）。
+- 冻结后路径已适配：配置/IOC/抓包/审计落在 **exe 同目录**（可写），前端资源在包内只读区——见 `aptguard/config.py` 的 `sys.frozen` 分支。
+- 前置条件：**实时抓包需目标机装 Npcap**；离线 pcap 分析与系统取证不需要。
+- 如需 `setup.exe` 安装包：安装 Inno Setup 后编译 `installer.iss`（输出到 `dist/APTGuard-setup-1.1.0.exe`）；普通应急取证推荐绿色版 zip，用完即删、不留安装痕迹。
+- 打包在 Win7 上请用 Python 3.8.10 + `pyinstaller>=5,<6`（脚本已限制）；Win10/11 可用更新版本。

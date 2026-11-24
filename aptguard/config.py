@@ -2,17 +2,28 @@
 """配置与IOC管理"""
 import json
 import os
+import sys
 import threading
 import time
 from pathlib import Path
 
 from .util import load_json, save_json
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-PKG_DIR = Path(__file__).resolve().parent
-WEB_DIR = PKG_DIR / "web"
-CAPTURES_DIR = PROJECT_ROOT / "captures"
-DATA_DIR = PROJECT_ROOT / "data"
+# PyInstaller 冻结后 __file__ 指向 _MEIPASS 内的临时目录, 而配置/数据应落在 exe 旁边。
+# 冻结时: 资源(web)在 _MEIPASS, 运行时数据(captures/data/config)在 exe 目录。
+if getattr(sys, "frozen", False):
+    EXE_DIR = Path(sys.executable).resolve().parent
+    BUNDLE_DIR = Path(getattr(sys, "_MEIPASS", str(EXE_DIR)))
+else:
+    EXE_DIR = Path(__file__).resolve().parent.parent
+    BUNDLE_DIR = EXE_DIR
+
+PROJECT_ROOT = EXE_DIR
+PKG_DIR = BUNDLE_DIR / "aptguard"
+# 开发时 web/ 在 aptguard/ 内; 打包后 PyInstaller 把 web/ 放到 _MEIPASS 根
+WEB_DIR = (BUNDLE_DIR / "web") if getattr(sys, "frozen", False) else (PKG_DIR / "web")
+CAPTURES_DIR = EXE_DIR / "captures"
+DATA_DIR = EXE_DIR / "data"
 
 DEFAULT_CONFIG = {
     "web": {"host": "127.0.0.1", "port": 5000, "auto_browser": True},
