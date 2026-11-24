@@ -1,0 +1,411 @@
+# -*- coding: utf-8 -*-
+"""一键处置执行器: 计划任务/启动项/服务/WMI/IFEO/文件隔离/防火墙封禁等
+所有操作以管理员权限执行(工具本身以管理员运行), 全量写入审计日志。
+"""
+import json
+import os
+import re
+import shutil
+import threading
+import time
+
+from .config import DATA_DIR
+from .util import IS_WINDOWS, run_cmd, run_ps, fmt_ts, now_ts, parse_command_path
+
+QUAR_DIR = os.path.join(os.environ.get("SystemDrive", "C:"), "APTGuard_Quarantine")
+AUDIT_PATH = DATA_DIR / "action_log.json"
+MANIFEST_PATH = DATA_DIR / "quarantine_manifest.json"
+
+# ---------------------------------------------------------------- 参数校验
+RE_IPV4 = re.compile(r"^\d{1,3}(\.\d{1,3}){3}$")
+RE_NAME = re.compile(r"^[\w\-\. \\$\(\)\[\]]{1,160}$")       # 任务/服务/账户名(不允许换行)
+RE_KEY = re.compile(r"^(HKCU|HKLM|HKCR|HKU)[\\][\w\-\. \\]{1,260}$")
+RE_PATH = re.compile(r"^[A-Za-z]:\\[^<>|\"'\r\n]{1,260}$")
+
+
+def _valid_ip(ip):
+    """严格校验: 合法IPv4 / IPv4范围(a.b.c.d-e.f.g.h) / 逗号列表。
+    禁止 '-h' 之类的netsh参数注入与 999.999.999.999 等非法地址"""
+    text = str(ip or "").strip()
+    if not text:
+        return False
+    for part in text.split(","):
+        part = part.strip()
+        # 范围格式: 两段都必须是合法IPv4
+        if "-" in part:
+            segments = part.split("-", 1)
+            if len(segments) != 2 or not all(RE_IPV4.match(s) for s in segments):
+                return False
+        elif not RE_IPV4.match(part):
+            return False
+        # 每段数值必须在 0-255
+        for seg in re.split(r"[.\-]", part):
+            if not seg.isdigit() or int(seg) > 255:
+                return False
+    return True
+
+
+def _fail(msg):
+    return {"ok": False, "output": msg}
+
+
+# ---------------------------------------------------------------- 审计日志
+_AUDIT_LOCK = threading.Lock()
+_MANIFEST_LOCK = threading.Lock()
+
+
+def audit(action, params, ok, output):
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with _AUDIT_LOCK:  # 并发处置时避免读-改-写互相覆盖
+        try:
+            logs = []
+            if AUDIT_PATH.exists():
+                logs = json.loads(AUDIT_PATH.read_text("utf-8"))
+            logs.append({"time": now_ts(), "time_h": fmt_ts(now_ts()),
+                         "action": action, "params": params,
+                         "ok": ok, "output": str(output)[:600]})
+            AUDIT_PATH.write_text(json.dumps(logs[-500:], ensure_ascii=False, indent=1),
+                                  "utf-8")
+        except Exception as e:
+            # 审计失败不可静默: 输出到stderr便于发现取证链中断
+            import sys
+            print("[!] 处置审计写入失败: %s" % e, file=sys.stderr, flush=True)
+
+
+def read_audit():
+    try:
+        logs = json.loads(AUDIT_PATH.read_text("utf-8"))
+        return list(reversed(logs))
+    except Exception:
+        return []
+
+
+# ---------------------------------------------------------------- 隔离区
+def quarantine_file(path):
+    """把文件移入隔离区并登记清单(sha256+时间), 便于回溯与还原。
+    path 可传纯路径或启动项命令串(如 "\"C:\\x\\a.exe\" -s"), 自动提取其中的文件路径"""
+    path = str(path or "").strip()
+    cand = path
+    if not (RE_PATH.match(cand) and os.path.isfile(cand)):
+        alt = parse_command_path(path)  # 从命令串中提取可执行文件路径
+        if alt and RE_PATH.match(alt) and os.path.isfile(alt):
+            cand = alt
+    if not (RE_PATH.match(cand) and os.path.isfile(cand)):
+        return _fail("文件不存在或路径不合法: %s" % path)
+    path = cand  # 关键: 后续操作使用解析出的真实路径, 而非原始命令串
+    try:
+        import hashlib
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1024 * 512), b""):
+                h.update(chunk)
+        sha256 = h.hexdigest()
+        os.makedirs(QUAR_DIR, exist_ok=True)
+        base = os.path.basename(path)
+        dest = os.path.join(QUAR_DIR, base + "." + time.strftime("%Y%m%d%H%M%S") + ".quar")
+        shutil.move(path, dest)
+        entry = {"time_h": fmt_ts(now_ts()), "orig": path, "dest": dest,
+                 "sha256": sha256, "size": os.path.getsize(dest)}
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        with _MANIFEST_LOCK:  # 并发隔离时避免读-改-写互相覆盖
+            manifest = []
+            if MANIFEST_PATH.exists():
+                manifest = json.loads(MANIFEST_PATH.read_text("utf-8"))
+            manifest.append(entry)
+            MANIFEST_PATH.write_text(json.dumps(manifest, ensure_ascii=False, indent=1), "utf-8")
+        return {"ok": True, "output": "已隔离至 %s (sha256=%s)" % (dest, sha256[:16] + "..."),
+                "entry": entry}
+    except Exception as e:
+        return _fail("隔离失败: %s" % e)
+
+
+# ---------------------------------------------------------------- 动作实现
+def _cmd_out(rc, out):
+    return ("OK" if rc == 0 else "RC=%d" % rc) + " | " + (out.strip() or "无输出")[:400]
+
+
+def act_block_ip_out(ip):
+    if not _valid_ip(ip):
+        return _fail("IP不合法: %s" % ip)
+    # 逗号列表按批拆分, 避免规则名/remoteip过长导致netsh失败
+    parts = [p.strip() for p in str(ip).split(",") if p.strip()]
+    if len(parts) <= 8:
+        parts = [",".join(parts)]
+    outs, all_ok = [], True
+    stamp = int(time.time() * 1000) % 100000000
+    for i, chunk in enumerate(parts):
+        rc, out = run_cmd(["netsh", "advfirewall", "firewall", "add", "rule",
+                           "name=APTDeny_%d_%d" % (stamp, i),
+                           "dir=out", "action=block", "remoteip=%s" % chunk], timeout=25)
+        outs.append(_cmd_out(rc, out))
+        all_ok = all_ok and rc == 0
+    return {"ok": all_ok, "output": " | ".join(outs)[:600]}
+
+
+def act_block_ip_in(ip):
+    if not _valid_ip(ip):
+        return _fail("IP不合法: %s" % ip)
+    parts = [p.strip() for p in str(ip).split(",") if p.strip()]
+    if len(parts) <= 8:
+        parts = [",".join(parts)]
+    outs, all_ok = [], True
+    stamp = int(time.time() * 1000) % 100000000
+    for i, chunk in enumerate(parts):
+        rc, out = run_cmd(["netsh", "advfirewall", "firewall", "add", "rule",
+                           "name=APTDenyIn_%d_%d" % (stamp, i),
+                           "dir=in", "action=block", "remoteip=%s" % chunk], timeout=25)
+        outs.append(_cmd_out(rc, out))
+        all_ok = all_ok and rc == 0
+    return {"ok": all_ok, "output": " | ".join(outs)[:600]}
+
+
+def act_kill_pid(pid):
+    if not re.match(r"^\d{1,7}$", str(pid)):
+        return _fail("PID不合法: %s" % pid)
+    rc, out = run_cmd(["taskkill", "/f", "/t", "/pid", str(pid)], timeout=25)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_del_reg_value(key, name):
+    if not (RE_KEY.match(str(key)) and RE_NAME.match(str(name))):
+        return _fail("键/值名不合法")
+    rc, out = run_cmd(["reg", "delete", str(key), "/v", str(name), "/f"], timeout=25)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_task_disable(name):
+    if not RE_NAME.match(str(name)):
+        return _fail("任务名不合法")
+    rc1, out1 = run_cmd(["schtasks", "/change", "/tn", str(name), "/disable"], timeout=30)
+    return {"ok": rc1 == 0, "output": _cmd_out(rc1, out1)}
+
+
+def act_task_delete(name):
+    if not RE_NAME.match(str(name)):
+        return _fail("任务名不合法")
+    run_cmd(["schtasks", "/change", "/tn", str(name), "/disable"], timeout=30)
+    rc, out = run_cmd(["schtasks", "/delete", "/tn", str(name), "/f"], timeout=30)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_service_disable(name):
+    if not RE_NAME.match(str(name)):
+        return _fail("服务名不合法")
+    rc1, out1 = run_cmd(["sc", "stop", str(name)], timeout=30)
+    rc2, out2 = run_cmd(["sc", "config", str(name), "start=", "disabled"], timeout=30)
+    ok = rc1 == 0 or rc2 == 0
+    return {"ok": ok, "output": _cmd_out(rc1, out1) + " | " + _cmd_out(rc2, out2)}
+
+
+def act_service_delete(name):
+    if not RE_NAME.match(str(name)):
+        return _fail("服务名不合法")
+    run_cmd(["sc", "stop", str(name)], timeout=30)
+    rc, out = run_cmd(["sc", "delete", str(name)], timeout=30)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_del_ifeo(key):
+    key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options" + "\\" + str(key)
+    if not RE_KEY.match(key):
+        return _fail("键不合法")
+    rc, out = run_cmd(["reg", "delete", key, "/v", "Debugger", "/f"], timeout=25)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def _wmi_name(s):
+    """WMI 对象名严格白名单: 只允许字母数字/点/下划线/横线/空格。
+    防止 ; $ " ' 等PowerShell元字符注入(该函数用于拼接PS脚本, 安全关键)"""
+    s = str(s or "")
+    if ":" in s:
+        s = s.split(":", 1)[1]
+    s = s.strip()[:120]
+    if not re.match(r"^[\w\.\- ]{1,120}$", s):
+        return ""
+    return s
+
+
+_WMI_ALLOWED_CLASSES = {
+    "CommandLineEventConsumer", "ActiveScriptEventConsumer",
+    "LogFileEventConsumer", "NTEventLogEventConsumer",
+    "ScriptingStandardConsumerSetting", "__EventFilter",
+    "__FilterToConsumerBinding",
+}
+
+
+def act_wmi_remove_consumer(cls, name):
+    n = _wmi_name(name)
+    c = str(cls or "CommandLineEventConsumer").strip()
+    if not n or c not in _WMI_ALLOWED_CLASSES:
+        return _fail("WMI类名或对象名不合法(已拦截)")
+    rc, out = run_ps(
+        "Get-WmiObject -Namespace root\\subscription -Class %s -Filter \"Name='%s'\" "
+        "| Remove-WmiObject" % (c, n), timeout=30)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_wmi_remove_filter(name):
+    n = _wmi_name(name)
+    if not n:
+        return _fail("WMI过滤器名不合法(已拦截)")
+    rc, out = run_ps(
+        "Get-WmiObject -Namespace root\\subscription -Class __EventFilter "
+        "-Filter \"Name='%s'\" | Remove-WmiObject" % n, timeout=30)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_wmi_remove_bindings():
+    rc, out = run_ps(
+        "Get-WmiObject -Namespace root\\subscription -Class __FilterToConsumerBinding "
+        "| Remove-WmiObject", timeout=40)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_del_host_line(line):
+    line = str(line).strip()
+    hosts = r"C:\Windows\System32\drivers\etc\hosts"
+    try:
+        # 保留原编码与换行: Windows hosts 可能为 ANSI/UTF-16, 统一utf-8读写会损坏内容
+        with open(hosts, "rb") as fh:
+            raw = fh.read()
+        if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+            enc = "utf-16"
+        else:
+            enc = "utf-8"
+            try:
+                raw.decode("utf-8")
+            except UnicodeDecodeError:
+                enc = "gbk"
+        lines = raw.decode(enc, "replace").splitlines(keepends=True)
+        bak = hosts + ".bak." + time.strftime("%Y%m%d%H%M%S")
+        shutil.copy2(hosts, bak)
+        kept = [l for l in lines if l.strip() != line]
+        with open(hosts, "wb") as fh:
+            fh.write("".join(kept).encode(enc, "replace"))
+        return {"ok": True, "output": "已移除 %d 行, 备份: %s" % (len(lines) - len(kept), bak)}
+    except Exception as e:
+        return _fail("hosts清理失败: %s" % e)
+
+
+def act_del_user(name):
+    n = str(name).replace("'", "").strip()
+    if not re.match(r"^[\w\-\.\$\s]{1,60}$", n):
+        return _fail("账户名不合法")
+    if n.lower() in ("administrator", "defaultaccount", "wdagutilityaccount"):
+        return _fail("拒绝删除内置系统账户: %s" % n)
+    run_cmd(["net", "user", n, "/active:no"], timeout=20)
+    rc, out = run_cmd(["net", "user", n, "/delete"], timeout=20)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_remove_group_member(group, member):
+    g = str(group).replace("'", "").strip()
+    m = str(member).replace("'", "").strip()
+    if not (re.match(r"^[\w\-\.\s]{1,60}$", g) and re.match(r"^[\w\-\.\$\s]{1,60}$", m)):
+        return _fail("组/成员名不合法")
+    rc, out = run_cmd(["net", "localgroup", g, m, "/delete"], timeout=20)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_clear_autologon():
+    rc, out = run_cmd(["reg", "delete",
+                       r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                       "/v", "DefaultPassword", "/f"], timeout=20)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_restore_winlogon(field):
+    f = str(field)
+    if f not in ("Shell", "Userinit"):
+        return _fail("仅支持 Shell/Userinit")
+    defaults = {"Shell": "explorer.exe", "Userinit": "C:\\Windows\\system32\\userinit.exe,"}
+    rc, out = run_cmd(["reg", "add",
+                       r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon",
+                       "/v", f, "/t", "REG_SZ", "/d", defaults[f], "/f"], timeout=20)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+def act_lsa_remove_package(field, pkg):
+    f = str(field)
+    if f not in ("security_packages", "notification_packages"):
+        return _fail("字段不合法")
+    ps_field = "Security Packages" if f == "security_packages" else "Notification Packages"
+    p = _wmi_name(pkg)
+    script = ("$k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Lsa'; "
+              "$v=(Get-ItemProperty -Path $k -Name '%s').'%s'; "
+              "$n=@($v | Where-Object {$_ -ne '%s'}); "
+              "Set-ItemProperty -Path $k -Name '%s' -Value $n; "
+              "'已移除 %s, 剩余: ' + ($n -join ',')" % (ps_field, ps_field, p, ps_field, p))
+    rc, out = run_ps(script, timeout=30)
+    return {"ok": rc == 0, "output": _cmd_out(rc, out)}
+
+
+# ---------------------------------------------------------------- 动作注册表
+ACTIONS = {
+    "block_ip_out":        {"label": "防火墙封禁出站IP", "handler": act_block_ip_out,
+                            "params": ["ip"], "danger": "high"},
+    "block_ip_in":         {"label": "防火墙封禁入站IP", "handler": act_block_ip_in,
+                            "params": ["ip"], "danger": "high"},
+    "kill_pid":            {"label": "结束进程树", "handler": act_kill_pid,
+                            "params": ["pid"], "danger": "medium"},
+    "del_reg_value":       {"label": "删除注册表键值", "handler": act_del_reg_value,
+                            "params": ["key", "name"], "danger": "high"},
+    "quarantine_file":     {"label": "隔离文件", "handler": lambda p: quarantine_file(p),
+                            "params": ["path"], "danger": "medium"},
+    "task_disable":        {"label": "禁用计划任务", "handler": act_task_disable,
+                            "params": ["name"], "danger": "medium"},
+    "task_delete":         {"label": "删除计划任务", "handler": act_task_delete,
+                            "params": ["name"], "danger": "high"},
+    "service_disable":     {"label": "停止并禁用服务", "handler": act_service_disable,
+                            "params": ["name"], "danger": "medium"},
+    "service_delete":      {"label": "删除服务", "handler": act_service_delete,
+                            "params": ["name"], "danger": "high"},
+    "del_ifeo":            {"label": "删除IFEO Debugger", "handler": act_del_ifeo,
+                            "params": ["key"], "danger": "high"},
+    "wmi_remove_consumer": {"label": "删除WMI事件消费者", "handler": act_wmi_remove_consumer,
+                            "params": ["cls", "name"], "danger": "high"},
+    "wmi_remove_filter":   {"label": "删除WMI事件过滤器", "handler": act_wmi_remove_filter,
+                            "params": ["name"], "danger": "high"},
+    "wmi_remove_bindings": {"label": "删除WMI订阅绑定", "handler": lambda: act_wmi_remove_bindings(),
+                            "params": [], "danger": "high"},
+    "del_host_line":       {"label": "清理hosts可疑行", "handler": act_del_host_line,
+                            "params": ["line"], "danger": "medium"},
+    "del_user":            {"label": "禁用并删除账户", "handler": act_del_user,
+                            "params": ["name"], "danger": "high"},
+    "remove_group_member": {"label": "移出特权组", "handler": act_remove_group_member,
+                            "params": ["group", "member"], "danger": "high"},
+    "clear_autologon":     {"label": "清除自动登录口令", "handler": lambda: act_clear_autologon(),
+                            "params": [], "danger": "medium"},
+    "restore_winlogon":    {"label": "还原Winlogon默认值", "handler": act_restore_winlogon,
+                            "params": ["field"], "danger": "high"},
+    "lsa_remove_package":  {"label": "移除LSA异常包", "handler": act_lsa_remove_package,
+                            "params": ["field", "pkg"], "danger": "high"},
+    "remove_startup_file": {"label": "移出启动项文件(隔离)", "handler": lambda p: quarantine_file(p),
+                            "params": ["path"], "danger": "medium"},
+}
+
+
+def execute_action(action_type, params):
+    """执行处置动作(仅Windows)。返回 {ok, output}。"""
+    meta = ACTIONS.get(action_type)
+    if not meta:
+        return _fail("未知动作: %s" % action_type)
+    if not IS_WINDOWS:
+        return _fail("处置执行仅支持Windows环境(当前为演示/分析模式)")
+    params = params or {}
+    try:
+        result = meta["handler"](*[params[k] for k in meta["params"]])
+    except TypeError as e:
+        result = _fail("参数缺失: %s" % e)
+    except Exception as e:
+        result = _fail("执行异常: %s" % e)
+    audit(action_type, params, result.get("ok"), result.get("output", ""))
+    return result
+
+
+def list_actions():
+    out = []
+    for t, meta in ACTIONS.items():
+        out.append({"type": t, "label": meta["label"],
+                    "params": meta["params"], "danger": meta["danger"]})
+    return out

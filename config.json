@@ -1,0 +1,44 @@
+{
+  "web": {
+    "host": "127.0.0.1",
+    "port": 5000,
+    "auto_browser": true
+  },
+  "capture": {
+    "iface": "auto",
+    "bpf": "",
+    "auto_start": true
+  },
+  "analysis": {
+    "beacon_min_packets": 12,
+    "beacon_min_interval": 5,
+    "beacon_max_interval": 900,
+    "beacon_max_cv": 0.5,
+    "beacon_min_duration": 60,
+    "exfil_bytes": 104857600,
+    "lateral_min_hosts": 10,
+    "lateral_window_sec": 600,
+    "vertical_min_ports": 30,
+    "dga_min_nxdomain": 12,
+    "dga_min_entropy": 2.6,
+    "dns_tunnel_min_label": 28,
+    "dns_tunnel_min_entropy": 3.2,
+    "top_nodes": 300
+  },
+  "collect": {
+    "logon_max_events": 250,
+    "failed_max_events": 250,
+    "proc_events_max": 150,
+    "powershell_max": 100
+  },
+  "whitelist_domains": [
+    "windowsupdate.com",
+    "microsoft.com",
+    "windows.com",
+    "msftconnecttest.com",
+    "office.com",
+    "qq.com",
+    "360.cn"
+  ],
+  "beacon_port_blacklist": [53, 123, 137, 138, 1900, 5353, 5355]
+}

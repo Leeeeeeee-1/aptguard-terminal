@@ -1,0 +1,280 @@
+# -*- coding: utf-8 -*-
+"""APTGuard 回归测试: 处置参数校验 / 脚本注入防护 / 检测模型修正。
+运行: python -m unittest discover -s tests -v
+不依赖 Windows / scapy / flask, 可在任意平台执行。"""
+import os
+import sys
+import tempfile
+import unittest
+from collections import deque
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from aptguard import util
+from aptguard import execute as ex
+from aptguard import threat
+from aptguard import analyzer
+from aptguard.flows import FlowTable, canonical_key
+from aptguard.dns import DnsTracker
+from aptguard.config import Config
+
+HOST = "192.168.1.10"
+NOW = 1700000000.0
+
+
+def make_flow(table, src, dst, sport, dport, proto="TCP", nbytes=1000,
+              out=0, last=NOW, ts=None, ts_src=None, ts_dst=None, process=""):
+    key = canonical_key(proto, src, sport, dst, dport)
+    f = {"key": "|".join(str(x) for x in key), "proto": proto,
+         "src_ip": src, "src_port": sport, "dst_ip": dst, "dst_port": dport,
+         "packets": 1, "bytes": nbytes, "bytes_out": out,
+         "first": last, "last": last, "syn": 0, "fin": 0, "rst": 0, "psh": 0,
+         "pid": None, "process": process, "tags": [], "ioc": False,
+         "ts": deque(ts if ts is not None else [last]),
+         "ts_src": deque(ts_src if ts_src is not None else [last]),
+         "ts_dst": deque(ts_dst if ts_dst is not None else [])}
+    if src in table.host_ips and dst not in table.host_ips:
+        f["local_ip"], f["local_port"] = src, sport
+        f["remote_ip"], f["remote_port"] = dst, dport
+    elif dst in table.host_ips and src not in table.host_ips:
+        f["local_ip"], f["local_port"] = dst, dport
+        f["remote_ip"], f["remote_port"] = src, sport
+    table.flows[key] = f
+    return f
+
+
+def new_table():
+    t = FlowTable()
+    t.set_host_ips({HOST})
+    return t
+
+
+def new_config():
+    return Config(root=tempfile.mkdtemp())
+
+
+def titles(findings):
+    return [f["title"] for f in findings]
+
+
+class TestValidators(unittest.TestCase):
+    def test_valid_ip(self):
+        for good in ("1.2.3.4", "1.2.3.4-1.2.3.9", "1.2.3.4,5.6.7.8", "0.0.0.0", "255.255.255.255"):
+            self.assertTrue(ex._valid_ip(good), good)
+        for bad in ("-h", "999.1.1.1", "1.2.3.4;calc", "1.2.3", "1.2.3.4-",
+                    "1.2.3.4 & calc", "", "1.2.3.256", "abc"):
+            self.assertFalse(ex._valid_ip(bad), bad)
+
+    def test_bat_q(self):
+        self.assertEqual(threat._bat_q("C:\\a b\\x.exe"), '"C:\\a b\\x.exe"')
+        for bad in ('a"b', "a&b", "a|b", "a<b", "a>b", "a%b", "a^b", "a\nb", "a\rb"):
+            self.assertIsNone(threat._bat_q(bad), bad)
+
+    def test_wmi_name(self):
+        self.assertEqual(ex._wmi_name("CommandLineEventConsumer:WinEvent"), "WinEvent")
+        self.assertEqual(ex._wmi_name("Good Name-1.2"), "Good Name-1.2")
+        for bad in ("a';calc", 'a"b', "a$(x)", "a`b", "a;b", "a|b", ""):
+            self.assertEqual(ex._wmi_name(bad), "", bad)
+
+    def test_parse_command_path(self):
+        self.assertEqual(util.parse_command_path('"C:\\x\\a.exe" -s'), "C:\\x\\a.exe")
+        self.assertEqual(util.parse_command_path("C:\\x\\a.exe -s"), "C:\\x\\a.exe")
+
+
+class TestScriptInjection(unittest.TestCase):
+    def _script(self, findings, fmt="bat"):
+        return threat.generate_response_script(findings, fmt)
+
+    def test_reg_value_name_injection_skipped(self):
+        payload = 'x" & calc & "'
+        f = threat.finding("high", "t", "T1547.001", evidence=["e"],
+                           actions=[threat._act("del_reg_value", "d",
+                                                key=r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run",
+                                                name=payload)])
+        for fmt in ("bat", "ps1"):
+            s = self._script([f], fmt)
+            self.assertNotIn("calc", s)
+            self.assertIn("[已跳过]", s)
+
+    def test_raw_commands_not_embedded(self):
+        # 4688 命令行攻击者可控, 旧版原样嵌入 bat 造成注入; 现在不应出现在脚本中
+        payload = 'wmic process where "commandline=\'a" & calc & "\'" delete'
+        f = threat.finding("high", "t", "T1059.001", evidence=["e"], commands=[payload])
+        for fmt in ("bat", "ps1"):
+            s = self._script([f], fmt)
+            self.assertNotIn("calc", s)
+            self.assertNotIn("wmic", s)
+
+    def test_restore_winlogon_field_whitelist(self):
+        f = threat.finding("high", "t", "T1547.004", evidence=["e"],
+                           actions=[threat._act("restore_winlogon", "d", field="Shell & calc")])
+        s = self._script([f])
+        self.assertNotIn("calc", s)
+        ok = threat.finding("high", "t", "T1547.004", evidence=["e"],
+                            actions=[threat._act("restore_winlogon", "d", field="Shell")])
+        self.assertIn("explorer.exe", self._script([ok]))
+
+    def test_del_user_spaces_quoted(self):
+        f = threat.finding("high", "t", "T1136.001", evidence=["e"],
+                           actions=[threat._act("del_user", "d", name="John Doe")])
+        s = self._script([f])
+        self.assertIn('net user "John Doe" /delete', s)
+
+    def test_valid_action_still_generated(self):
+        f = threat.finding("critical", "t", "T1071", evidence=["e"],
+                           actions=[threat._act("block_ip_out", "d", ip="45.33.20.86")])
+        s = self._script([f])
+        self.assertIn("remoteip=45.33.20.86", s)
+
+
+class TestAnalysisModel(unittest.TestCase):
+    def test_exfil_counts_outbound_only(self):
+        cfg = new_config()
+        t = new_table()
+        make_flow(t, HOST, "8.8.8.8", 50000, 443, nbytes=200 * 1024 * 1024, out=1024)
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        self.assertNotIn("单会话大流量外传嫌疑", titles(fs))
+        t2 = new_table()
+        make_flow(t2, HOST, "8.8.8.8", 50000, 443, nbytes=200 * 1024 * 1024, out=200 * 1024 * 1024)
+        fs2 = analyzer.analyze(t2, DnsTracker(), cfg, cfg.iocs())
+        self.assertIn("单会话大流量外传嫌疑", titles(fs2))
+
+    def test_lateral_time_window(self):
+        cfg = new_config()
+        t = new_table()
+        make_flow(t, HOST, "8.8.8.8", 50000, 443, last=NOW)  # 时间锚点
+        for i in range(12):
+            make_flow(t, HOST, "192.168.1.%d" % (100 + i), 50000 + i, 445, last=NOW)
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        self.assertTrue(any("横向" in x for x in titles(fs)))
+        # 同样的横向连接但发生在窗口之外 -> 不应告警
+        t2 = new_table()
+        make_flow(t2, HOST, "8.8.8.8", 50000, 443, last=NOW)
+        for i in range(12):
+            make_flow(t2, HOST, "192.168.1.%d" % (100 + i), 50000 + i, 445, last=NOW - 10000)
+        fs2 = analyzer.analyze(t2, DnsTracker(), cfg, cfg.iocs())
+        self.assertFalse(any("横向" in x for x in titles(fs2)))
+
+    def test_vertical_scan(self):
+        cfg = new_config()
+        t = new_table()
+        for p in range(1000, 1040):
+            make_flow(t, HOST, "8.8.8.8", 50000 + p, p, last=NOW)
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        self.assertTrue(any("纵向" in x for x in titles(fs)))
+
+    def test_dga_entropy_and_full_scan(self):
+        cfg = new_config()
+        dns = DnsTracker()
+        import random
+        rng = random.Random(7)
+        for i in range(15):
+            label = "".join(rng.choice("abcdefghijklmnopqrstuvwxyz") for _ in range(14))
+            name = label + ".biz"
+            dns.domains[name] = {"name": name, "base": "biz", "count": 1,
+                                 "nxdomain": 1, "types": {}, "ips": set(), "txt": [],
+                                 "first": NOW, "last": NOW, "max_label_len": 14,
+                                 "max_entropy": util.entropy(label)}
+        fs = analyzer.dns_findings(dns, cfg, [])
+        self.assertTrue(any("DGA" in x for x in titles(fs)))
+        # 低熵(手误/正常NXDOMAIN)不应判DGA
+        dns2 = DnsTracker()
+        for i in range(15):
+            name = "aaaaaaaaaaaa%d.biz" % i
+            dns2.domains[name] = {"name": name, "base": "biz", "count": 1,
+                                  "nxdomain": 1, "types": {}, "ips": set(), "txt": [],
+                                  "first": NOW, "last": NOW, "max_label_len": 15,
+                                  "max_entropy": util.entropy(name.split(".")[0])}
+        fs2 = analyzer.dns_findings(dns2, cfg, [])
+        self.assertFalse(any("DGA" in x for x in titles(fs2)))
+
+    def test_reverse_prefers_most_queried(self):
+        dns = DnsTracker()
+        dns.ip_domain_counts["1.2.3.4"] = {"evil.short.com": 1, "legit.example.com": 50}
+        self.assertEqual(dns.reverse("1.2.3.4"), "legit.example.com")
+
+    def test_reresolve_endpoints(self):
+        t = new_table()
+        f = make_flow(t, "8.8.8.8", HOST, 443, 50000)
+        # 模拟导入期方向缺失
+        f.pop("local_ip", None)
+        f.pop("remote_ip", None)
+        t.reresolve_endpoints()
+        self.assertEqual(f["local_ip"], HOST)
+        self.assertEqual(f["remote_ip"], "8.8.8.8")
+
+
+class TestHotPath(unittest.TestCase):
+    def setUp(self):
+        try:
+            from scapy.all import IP, TCP, Raw
+        except Exception:
+            self.skipTest("scapy not installed")
+        self.IP, self.TCP, self.Raw = IP, TCP, Raw
+
+    def test_incremental_stats_hist_and_direction_samples(self):
+        t = new_table()
+        out_pkt = self.IP(src=HOST, dst="8.8.8.8") / self.TCP(sport=50000, dport=443) / self.Raw(b"x" * 100)
+        out_pkt.time = NOW
+        in_pkt = self.IP(src="8.8.8.8", dst=HOST) / self.TCP(sport=443, dport=50000) / self.Raw(b"y" * 50)
+        in_pkt.time = NOW + 1
+        t.on_packet(out_pkt)
+        t.on_packet(in_pkt)
+        s = t.stats_summary()
+        self.assertEqual(s["packets"], 2)
+        self.assertEqual(s["bytes"], len(out_pkt) + len(in_pkt))
+        f = list(t.flows.values())[0]
+        self.assertEqual(len(f["ts_src"]), 1)
+        self.assertEqual(len(f["ts_dst"]), 1)
+        self.assertEqual(f["bytes_out"], len(out_pkt))
+        self.assertEqual(list(t.out_samples(f)), [NOW])
+        tl = t.timeline(NOW + 10)
+        self.assertEqual(sum(r["pkts"] for r in tl), 2)
+
+
+class TestCaching(unittest.TestCase):
+    def test_all_findings_cache_and_invalidation(self):
+        from aptguard.server import AppState
+        from aptguard.capture import CaptureEngine
+        cfg = new_config()
+        t = new_table()
+        dns = DnsTracker()
+        eng = CaptureEngine(t, dns)
+        t.set_host_ips({HOST})  # engine 初始化会刷新为真实IP, 测试重置
+        st = AppState(cfg, t, dns, eng)
+        make_flow(t, HOST, "8.8.8.8", 50000, 443,
+                  nbytes=200 * 1024 * 1024, out=200 * 1024 * 1024)
+        a = st.all_findings()
+        b = st.all_findings()
+        self.assertIs(a, b)  # 命中缓存, 同一对象
+        cfg.save_iocs({"ips": ["8.8.8.8"]})
+        st._net_cache = (0, (-1, -1), [])  # 模拟 /api/iocs 保存后的缓存重置
+        c = st.all_findings()
+        self.assertIsNot(a, c)
+        self.assertTrue(any("IOC" in f["title"] for f in c))
+
+    def test_system_findings_cache(self):
+        from aptguard.server import AppState
+        from aptguard.capture import CaptureEngine
+        cfg = new_config()
+        t = new_table()
+        dns = DnsTracker()
+        eng = CaptureEngine(t, dns)
+        st = AppState(cfg, t, dns, eng)
+        st.system = {"supported": True, "processes": [], "autostart": {}, "events": {}}
+        st.system_time = NOW
+        a = st.system_findings()
+        self.assertIs(a, st.system_findings())
+
+
+class TestRunCmd(unittest.TestCase):
+    def test_stderr_kept_on_failure(self):
+        if util.IS_WINDOWS:
+            self.skipTest("posix only")
+        rc, out = util.run_cmd(["ls", "/definitely_missing_xyz_123"], timeout=5)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("[stderr]", out)
+
+
+if __name__ == "__main__":
+    unittest.main()

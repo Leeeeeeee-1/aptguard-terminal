@@ -1,0 +1,406 @@
+# -*- coding: utf-8 -*-
+"""Web 服务: Flask API + 静态界面"""
+import json
+import os
+import threading
+import time
+
+from flask import Flask, request, send_file, Response
+from werkzeug.utils import secure_filename
+
+from . import __version__
+from .analyzer import analyze as analyze_network, build_topology, attack_summary
+from .threat import analyze_system, risk_summary, generate_response_script, SEV_ORDER
+from .util import now_ts, fmt_ts, is_admin
+from .config import WEB_DIR, CAPTURES_DIR, DATA_DIR
+from .collectors.system import collect_all, host_info
+from . import family_db, intel
+from .execute import execute_action, read_audit, list_actions, audit as audit_action
+
+
+class AppState(object):
+    """全局运行时状态"""
+
+    def __init__(self, config, table, dns, engine):
+        self.config = config
+        self.table = table
+        self.dns = dns
+        self.engine = engine
+        self.system = None          # 最近一次取证采集结果
+        self.system_running = False
+        self.system_time = None
+        self.system_error = ""
+        self.demo = False
+        self.started_at = now_ts()
+        self._net_cache = (0, (-1, -1), [])
+        self._topo_cache = (0, None)
+        self._all_cache = (None, None)   # (key, findings) 告警合并结果缓存
+        self._sys_cache = (None, None)   # (key, findings) 系统研判结果缓存
+        # CSRF 防护: 一次性token, 处置等敏感操作必须携带
+        import secrets
+        self.csrf_token = secrets.token_hex(24)
+
+    # ------------------------------------------------------------ 分析
+    def network_findings(self, ttl=8.0):
+        # 会话数与报文数都没变时直接复用缓存, 避免大流量下反复全量分析
+        stats = self.table.stats_summary()
+        sig = (stats["flows"], stats["packets"])
+        if time.time() - self._net_cache[0] < ttl and self._net_cache[1] == sig:
+            return self._net_cache[2]
+        findings = analyze_network(self.table, self.dns, self.config,
+                                   self.config.iocs())
+        self._net_cache = (time.time(), sig, findings)
+        return findings
+
+    def system_findings(self):
+        key = (self.system_time, self.config.iocs_stamp())
+        if self._sys_cache[0] == key and self._sys_cache[1] is not None:
+            return self._sys_cache[1]
+        res = analyze_system(self.system, self.config.iocs(), self.config)
+        self._sys_cache = (key, res)
+        return res
+
+    def all_findings(self):
+        net = self.network_findings()
+        cache_key = (self._net_cache[1], self.system_time, self.config.iocs_stamp())
+        if self._all_cache[0] == cache_key:
+            return self._all_cache[1]
+        findings = list(net) + list(self.system_findings())
+        findings.sort(key=lambda f: SEV_ORDER.get(f["severity"], 9))
+        # 去重合并: 同标题+同目标(intel中的IP/域名)的告警合并证据与动作,
+        # 避免同一IOC目标的多条会话刷出重复卡片
+        seen = {}
+        out = []
+        for f in findings:
+            intel = f.get("intel") or {}
+            # 证据首行纳入去重键: 区分不同artifact(如不同Run键/不同任务),
+            # 否则 intel 为空的系统告警会被错误合并, 丢失独立的一键处置按钮
+            ev0 = (f.get("evidence") or [""])[0]
+            key = (f["title"], f.get("attack", {}).get("id", ""),
+                   tuple(sorted(intel.get("ips", []))),
+                   tuple(sorted(intel.get("domains", []))),
+                   ev0[:80])
+            if key in seen:
+                old = seen[key]
+                for e in f.get("evidence") or []:
+                    if e not in old["evidence"] and len(old["evidence"]) < 12:
+                        old["evidence"].append(e)
+                for a in f.get("actions") or []:
+                    if a not in old.get("actions", []) and len(old.get("actions", [])) < 8:
+                        old.setdefault("actions", []).append(a)
+                continue
+            seen[key] = f
+            out.append(f)
+        # 家族关联(快速了解威胁背景)
+        fam_hits = family_db.match_families(out)
+        for f in out:
+            f["families"] = fam_hits.get(f["id"], [])
+        self._all_cache = (cache_key, out)
+        return out
+
+    def topology(self, ttl=5.0):
+        if time.time() - self._topo_cache[0] < ttl:
+            return self._topo_cache[1]
+        topo = build_topology(self.table, self.dns, self.config,
+                              self.network_findings())
+        self._topo_cache = (time.time(), topo)
+        return topo
+
+    # ------------------------------------------------------------ 取证
+    def collect_system_async(self):
+        if self.system_running:
+            return False, "采集进行中"
+        self.system_running = True
+        self.system_error = ""
+
+        def worker():
+            try:
+                result = collect_all(self.config, self.config.iocs(), self.table)
+                self.system = result
+                self.system_time = now_ts()
+            except Exception as e:
+                self.system_error = str(e)
+            finally:
+                self.system_running = False
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True, ""
+
+
+def _json(obj, status=200):
+    return Response(json.dumps(obj, ensure_ascii=False, default=str),
+                    status=status, mimetype="application/json")
+
+
+def create_app(state):
+    app = Flask("aptguard", static_folder=str(WEB_DIR), static_url_path="/static")
+    app.config["MAX_CONTENT_LENGTH"] = 500 * 1024 * 1024
+
+    # ------------------------------------------------ 本地-only + CSRF 统一守卫
+    # 修复: 旧版仅对 /api/respond/execute 做 Origin 前缀匹配, 可被
+    # DNS rebinding(如 127.0.0.1.evil.com)绕过; 其余写接口完全无防护。
+    @app.before_request
+    def _local_guard():
+        from urllib.parse import urlparse
+        if not request.path.startswith("/api/"):
+            return None
+        host = (request.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]")
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return _json({"error": "forbidden host (DNS rebinding?)"}, 403)
+        origin = request.headers.get("Origin")
+        if origin is not None and (urlparse(origin).hostname or "") not in ("127.0.0.1", "localhost", "::1"):
+            return _json({"error": "cross-origin request"}, 403)
+        if request.method in ("POST", "PUT", "DELETE"):
+            if request.is_json:
+                token = (request.get_json(silent=True) or {}).get("token")
+            else:
+                token = request.form.get("token") or request.args.get("token")
+            if token != state.csrf_token:
+                return _json({"error": "invalid csrf token"}, 403)
+        return None
+
+    # ------------------------------------------------ 静态页
+    @app.route("/")
+    def index():
+        return send_file(str(WEB_DIR / "index.html"))
+
+    # ------------------------------------------------ 总览
+    @app.route("/api/overview")
+    def api_overview():
+        stats = state.table.stats_summary()
+        # 统计口径与告警页一致(经 all_findings 去重合并)
+        fs = state.all_findings()
+        counts = {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        for f in fs:
+            counts[f["severity"]] = counts.get(f["severity"], 0) + 1
+        risk = risk_summary(fs)
+        host = host_info()
+        return _json({
+            "version": __version__,
+            "csrf_token": state.csrf_token,
+            "demo": state.demo,
+            "admin": is_admin(),
+            "python": os.sys.version.split()[0],
+            "platform": "%s %s" % (host.get("system"), host.get("release")),
+            "host": host,
+            "started_at": state.started_at,
+            "stats": stats,
+            "capture": state.engine.status(),
+            "findings": counts,
+            "risk": risk,
+            "system_time": state.system_time,
+            "system_running": state.system_running,
+            "system_error": state.system_error,
+            "system_supported": (state.system or {}).get("supported", False),
+        })
+
+    # ------------------------------------------------ 抓包控制
+    @app.route("/api/capture/start", methods=["POST"])
+    def api_capture_start():
+        body = request.get_json(silent=True) or {}
+        ok, msg = state.engine.start(body.get("iface"), body.get("bpf"))
+        return _json({"ok": ok, "msg": msg})
+
+    @app.route("/api/capture/stop", methods=["POST"])
+    def api_capture_stop():
+        state.engine.stop()
+        return _json({"ok": True})
+
+    # ------------------------------------------------ pcap 导入
+    @app.route("/api/pcap/import", methods=["POST"])
+    def api_pcap_import():
+        fh = request.files.get("file")
+        if not fh:
+            return _json({"ok": False, "msg": "未收到文件"}, 400)
+        CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
+        # 客户端文件名不可信: 去除路径分隔符/特殊字符, 防止目录穿越
+        safe = secure_filename(fh.filename or "") or "capture.pcap"
+        path = CAPTURES_DIR / ("upload_%s_%s" % (int(time.time()), safe))
+        fh.save(str(path))
+        # 只保留最近20个上传pcap, 防重复导入占满磁盘
+        try:
+            ups = sorted(CAPTURES_DIR.glob("upload_*"),
+                         key=lambda p: p.stat().st_mtime, reverse=True)
+            for old in ups[20:]:
+                old.unlink()
+        except Exception:
+            pass
+        ok, msg = state.engine.import_pcap(str(path))
+        return _json({"ok": ok, "msg": msg, "path": str(path)})
+
+    # ------------------------------------------------ 拓扑
+    @app.route("/api/topology")
+    def api_topology():
+        return _json(state.topology())
+
+    # ------------------------------------------------ 会话
+    @app.route("/api/flows")
+    def api_flows():
+        q = request.args.get("q", "")
+        tag = request.args.get("tag", "")
+        proto = request.args.get("proto", "")
+        try:
+            limit = min(max(1, int(request.args.get("limit", 1200))), 5000)
+        except (TypeError, ValueError):
+            limit = 1200
+        rows = state.table.list_flows(limit=limit, q=q, tag=tag,
+                                      proto=proto or None,
+                                      reverse_ip_cb=state.dns.reverse)
+        return _json({"rows": rows, "total": len(rows)})
+
+    # ------------------------------------------------ DNS
+    @app.route("/api/dns")
+    def api_dns():
+        wl = state.config.get("whitelist_domains", [])
+        from .analyzer import dns_flags
+        rows = []
+        for rec in state.dns.stats(limit=3000):
+            rec["flags"] = dns_flags(rec, state.config, wl)
+            rows.append(rec)
+        rows.sort(key=lambda r: (len(r["flags"]), r["count"]), reverse=True)
+        return _json({"rows": rows, "ip_domains": state.dns.ip_domain_map()})
+
+    # ------------------------------------------------ 时间线(近2小时, 采样)
+    @app.route("/api/timeline")
+    def api_timeline():
+        now = time.time()
+        rows = [{"t": b["t"], "time": fmt_ts(b["t"])[11:16], "pkts": b["pkts"]}
+                for b in state.table.timeline(now)]
+        return _json({"rows": rows})
+
+    # ------------------------------------------------ 告警
+    @app.route("/api/findings")
+    def api_findings():
+        findings = state.all_findings()
+        return _json({"rows": findings,
+                      "risk": risk_summary(findings),
+                      "attack": attack_summary(findings)})
+
+    # ------------------------------------------------ 系统取证
+    @app.route("/api/system")
+    def api_system():
+        if state.system is None:
+            return _json({"supported": False,
+                          "note": "尚未采集。点击右上角【采集系统取证】。",
+                          "running": state.system_running})
+        return _json(state.system)
+
+    @app.route("/api/system/refresh", methods=["POST"])
+    def api_system_refresh():
+        if state.demo:
+            return _json({"ok": False,
+                          "msg": "演示模式使用模拟取证数据, 不执行真实采集"})
+        ok, msg = state.collect_system_async()
+        return _json({"ok": ok, "msg": msg})
+
+    # ------------------------------------------------ ATT&CK
+    @app.route("/api/attack")
+    def api_attack():
+        return _json({"rows": attack_summary(state.all_findings())})
+
+    # ------------------------------------------------ IOC 管理
+    @app.route("/api/iocs", methods=["GET"])
+    def api_iocs_get():
+        return _json(state.config.iocs())
+
+    @app.route("/api/iocs", methods=["POST"])
+    def api_iocs_save():
+        body = request.get_json(silent=True) or {}
+        ok = state.config.save_iocs(body)
+        state._net_cache = (0, (-1, -1), [])
+        state._all_cache = (None, None)
+        state._sys_cache = (None, None)
+        return _json({"ok": ok})
+
+    # ------------------------------------------------ 处置脚本
+    @app.route("/api/respond")
+    def api_respond():
+        fmt = request.args.get("fmt", "bat")
+        findings = state.all_findings()
+        text = generate_response_script(findings, fmt)
+        return Response(text, mimetype="text/plain; charset=utf-8",
+                        headers={"Content-Disposition":
+                                 "attachment; filename=aptguard_response.%s" % ("ps1" if fmt == "ps1" else "bat")})
+
+    # ------------------------------------------------ 一键处置
+    @app.route("/api/respond/actions")
+    def api_actions_list():
+        return _json({"actions": list_actions()})
+
+    @app.route("/api/respond/execute", methods=["POST"])
+    def api_respond_execute():
+        body = request.get_json(silent=True) or {}
+        action = str(body.get("action", ""))
+        params = body.get("params") or {}
+        # CSRF 防护: 必须携带启动时的 token + confirm + 本机 Origin
+        if body.get("token") != state.csrf_token:
+            return _json({"ok": False, "output": "处置凭证无效(请刷新页面重试)"}, 403)
+        # 跨站/Rebinding 防护已由 before_request 统一守卫(精确Host+Origin校验)
+        if not body.get("confirm"):
+            return _json({"ok": False, "output": "缺少确认标记(confirm=true)"}, 400)
+        if state.demo:
+            # 演示模式下告警是模拟数据, 禁止对真实系统执行处置(如误杀真实进程)
+            result = {"ok": False,
+                      "output": "演示模式使用模拟数据, 已拒绝执行真实处置"}
+            audit_action(action, params, False, result["output"])
+            return _json(result)
+        result = execute_action(action, params)
+        # 处置后自动刷新取证数据(后台)
+        if result.get("ok"):
+            state.collect_system_async()
+        return _json(result)
+
+    @app.route("/api/actionlog")
+    def api_actionlog():
+        return _json({"rows": read_audit()})
+
+    # ------------------------------------------------ 家族库
+    @app.route("/api/families")
+    def api_families():
+        matched = {}
+        for f in state.all_findings():
+            for h in f.get("families") or []:
+                matched.setdefault(h["id"], []).append(f["title"])
+        rows = []
+        for fam in family_db.FAMILY_DB:
+            d = dict(fam)
+            d["color"] = family_db.CATEGORY_COLORS.get(fam["category"], "#60a5fa")
+            d["hit_titles"] = matched.get(fam["id"], [])
+            rows.append(d)
+        return _json({"rows": rows})
+
+    @app.route("/api/families/<fid>")
+    def api_family_detail(fid):
+        return _json(family_db.get_family(fid) or {"error": "未知家族"})
+
+    # ------------------------------------------------ 情报跳转
+    @app.route("/api/intel/sites")
+    def api_intel_sites():
+        return _json(intel.INTEL_SITES)
+
+    @app.route("/api/intel/links")
+    def api_intel_links():
+        t = request.args.get("type", "ip")
+        v = request.args.get("value", "")
+        return _json({"rows": intel.build_urls(t, v)})
+
+    # ------------------------------------------------ 报告
+    @app.route("/api/report")
+    def api_report():
+        from .report import build_report
+        html = build_report(state)
+        return Response(html, mimetype="text/html; charset=utf-8",
+                        headers={"Content-Disposition":
+                                 "inline; filename=aptguard_report.html"})
+
+    from werkzeug.exceptions import HTTPException
+
+    @app.errorhandler(HTTPException)
+    def http_error(e):
+        return _json({"error": e.description}, e.code)
+
+    @app.errorhandler(Exception)
+    def api_error(e):
+        return _json({"error": str(e)}, 500)
+
+    return app

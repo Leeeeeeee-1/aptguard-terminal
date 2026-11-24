@@ -1,0 +1,128 @@
+# -*- coding: utf-8 -*-
+"""配置与IOC管理"""
+import json
+import os
+import threading
+from pathlib import Path
+
+from .util import load_json, save_json
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+PKG_DIR = Path(__file__).resolve().parent
+WEB_DIR = PKG_DIR / "web"
+CAPTURES_DIR = PROJECT_ROOT / "captures"
+DATA_DIR = PROJECT_ROOT / "data"
+
+DEFAULT_CONFIG = {
+    "web": {"host": "127.0.0.1", "port": 5000, "auto_browser": True},
+    "capture": {"iface": "auto", "bpf": "", "auto_start": True},
+    "analysis": {
+        "beacon_min_packets": 12,   # 判定心跳所需最少报文数
+        "beacon_min_interval": 5,   # 心跳周期下限(秒)
+        "beacon_max_interval": 900, # 心跳周期上限(秒)
+        "beacon_max_cv": 0.5,       # 间隔变异系数上限(越小越规律)
+        "beacon_min_duration": 60,  # 心跳最短持续秒数(排除短burst误报)
+        "exfil_bytes": 104857600,   # 单会话外传告警阈值(默认100MB, 仅统计出站字节)
+        "lateral_min_hosts": 10,    # 横向扫描主机数阈值
+        "lateral_window_sec": 600,  # 横向/纵向扫描滑动时间窗(秒)
+        "vertical_min_ports": 30,   # 纵向扫描: 单目标不同端口数阈值
+        "dga_min_nxdomain": 12,     # DGA 判定 NXDOMAIN 域名个数
+        "dga_min_entropy": 2.6,     # DGA 候选标签熵下限(排除手误/正常NXDOMAIN; 短标签熵上限低, 不宜过高)
+        "dns_tunnel_min_label": 28, # 隧道判定: 最长标签长度
+        "dns_tunnel_min_entropy": 3.2,  # 隧道判定: 标签熵
+        "top_nodes": 300,           # 拓扑图最多展示节点数
+    },
+    "collect": {
+        "logon_max_events": 250,
+        "failed_max_events": 250,
+        "proc_events_max": 150,
+        "powershell_max": 100,
+    },
+    "whitelist_domains": [
+        "windowsupdate.com", "microsoft.com", "windows.com",
+        "msftconnecttest.com", "office.com", "qq.com", "360.cn",
+    ],
+    "beacon_port_blacklist": [53, 123, 137, 138, 1900, 5353, 5355],
+}
+
+DEFAULT_IOCS = {
+    "ips": [], "domains": [], "process_names": [], "file_hashes": [],
+    "note": "威胁情报IOC: ips/domains/process_names/file_hashes",
+}
+
+
+def _merge(base, extra):
+    """递归合并字典, extra 覆盖 base"""
+    for k, v in (extra or {}).items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _merge(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
+class Config(object):
+    """config.json + iocs.json 管理, 读取后可被 UI/CLI 实时覆盖"""
+
+    def __init__(self, root=None):
+        root = Path(root or PROJECT_ROOT)
+        self.config_path = root / "config.json"
+        self.iocs_path = root / "iocs.json"
+        self._lock = threading.RLock()
+        self.data = json.loads(json.dumps(DEFAULT_CONFIG))  # deep copy
+        disk = load_json(str(self.config_path), {}) or {}
+        _merge(self.data, disk)
+        self.demo_iocs = {}  # 演示模式注入的IOC(不落盘)
+        self._iocs_disk_cache = (None, None)  # (mtime, parsed) 避免每次分析都读盘
+
+    def get(self, dotted, default=None):
+        """config.get('analysis.beacon_max_cv')"""
+        with self._lock:
+            node = self.data
+            for part in dotted.split("."):
+                if isinstance(node, dict) and part in node:
+                    node = node[part]
+                else:
+                    return default
+            return node
+
+    def set_section(self, dotted, value):
+        with self._lock:
+            parts = dotted.split(".")
+            node = self.data
+            for part in parts[:-1]:
+                node = node.setdefault(part, {})
+            node[parts[-1]] = value
+
+    # ------------------------------------------------------------ IOC
+    def iocs_stamp(self):
+        """IOC 文件 mtime, 供上层缓存失效判断"""
+        try:
+            return os.path.getmtime(str(self.iocs_path))
+        except Exception:
+            return 0.0
+
+    def iocs(self):
+        with self._lock:
+            stamp = self.iocs_stamp()
+            if self._iocs_disk_cache[0] != stamp:
+                self._iocs_disk_cache = (
+                    stamp, load_json(str(self.iocs_path), None) or dict(DEFAULT_IOCS))
+            disk = self._iocs_disk_cache[1]
+            merged = dict(disk)
+            for key in ("ips", "domains", "process_names", "file_hashes"):
+                merged[key] = list(disk.get(key) or []) + list(self.demo_iocs.get(key) or [])
+            return merged
+
+    def save_iocs(self, obj):
+        clean = {}
+        for key in ("ips", "domains", "process_names", "file_hashes"):
+            items = obj.get(key) or []
+            if isinstance(items, str):
+                items = [x.strip() for x in items.replace(",", "\n").splitlines()]
+            clean[key] = [x.strip() for x in items if str(x).strip()]
+        clean["note"] = obj.get("note", DEFAULT_IOCS["note"])
+        with self._lock:  # 防止并发保存互相覆盖
+            ok = save_json(str(self.iocs_path), clean)
+            self._iocs_disk_cache = (None, None)  # 立即失效读缓存
+            return ok

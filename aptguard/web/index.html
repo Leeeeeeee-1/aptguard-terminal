@@ -1,0 +1,183 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>APTGuard · 终端APT分析与处置</title>
+<link rel="stylesheet" href="/static/style.css">
+<script src="/static/echarts.min.js"></script>
+</head>
+<body>
+<div class="app">
+
+  <aside class="sidebar">
+    <div class="logo">
+      <div class="logo-mark">🛡</div>
+      <div><div class="logo-name">APTGuard</div><div class="logo-sub">终端APT分析与处置</div></div>
+    </div>
+    <nav id="nav">
+      <a class="nav-item active" data-tab="topo"><svg viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.4"/><circle cx="5" cy="18" r="2.4"/><circle cx="19" cy="18" r="2.4"/><path d="M12 7.5v4M12 11.5L6.5 16M12 11.5l5.5 4.5"/></svg><span>拓扑总览</span></a>
+      <a class="nav-item" data-tab="flows"><svg viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h10"/></svg><span>会话分析</span></a>
+      <a class="nav-item" data-tab="dns"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><path d="M4 12h16M12 4c3 3 3 13 0 16M12 4c-3 3-3 13 0 16"/></svg><span>DNS与域名</span></a>
+      <a class="nav-item" data-tab="alerts"><svg viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 3H4z"/><path d="M10 22h4"/></svg><span>告警与IOC</span><span class="nav-badge hidden" id="alertBadge">0</span></a>
+      <a class="nav-item" data-tab="system"><svg viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v3M15 2v3M9 19v3M15 19v3M2 9h3M2 15h3M19 9h3M19 15h3"/></svg><span>系统取证</span></a>
+      <a class="nav-item" data-tab="attack"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/><circle cx="12" cy="12" r="3.5"/><path d="M12 2v3M12 19v3M2 12h3M19 12h3"/></svg><span>ATT&amp;CK</span></a>
+      <a class="nav-item" data-tab="family"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="7"/><path d="M12 5v-3M12 22v-3M5 12H2M22 12h-3M7 7L5 5M19 5l-2 2M7 17l-2 2M19 19l-2-2"/></svg><span>家族知识库</span></a>
+      <a class="nav-item" data-tab="iocs"><svg viewBox="0 0 24 24"><path d="M12 3l2 4 4 1-3 3 1 4-4-2-4 2 1-4-3-3 4-1z"/></svg><span>情报IOC</span></a>
+      <a class="nav-item" data-tab="respond"><svg viewBox="0 0 24 24"><path d="M12 3l7 3v6c0 4.5-3 8-7 9-4-1-7-4.5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg><span>处置方案</span></a>
+    </nav>
+    <div class="side-foot">
+      <div id="sideStatus" class="side-status"></div>
+      <div class="ver">v1.1.0 · 仅供授权防御用途</div>
+    </div>
+  </aside>
+
+  <div class="workspace">
+    <header class="topbar">
+      <h1 id="pageTitle">拓扑总览</h1>
+      <div class="top-actions">
+        <select id="ifaceSel" title="抓包网卡"><option value="">网卡: 自动</option></select>
+        <button id="btnStart" class="btn primary">▶ 抓包</button>
+        <button id="btnStop" class="btn">■ 停止</button>
+        <label class="btn file">⬆ 导入pcap<input type="file" id="pcapFile" accept=".pcap,.pcapng,.cap"></label>
+        <button id="btnCollect" class="btn">⟳ 采集取证</button>
+        <button id="btnReport" class="btn">📄 报告</button>
+        <div class="status-pill" id="statusPill"><span class="dot"></span><span id="statusText">加载中…</span></div>
+      </div>
+    </header>
+
+    <main id="content">
+
+      <section id="tab-topo" class="page active">
+        <div class="cards" id="statCards"></div>
+        <div class="filterbar">
+          <label class="switch"><input type="checkbox" id="fOnlyAlert"><span></span>仅告警相关</label>
+          <label class="switch"><input type="checkbox" id="fHideDns" checked><span></span>隐藏DNS节点</label>
+          <span class="muted">拖拽/滚轮缩放 · 点击节点查看详情与情报跳转</span>
+        </div>
+        <div class="split">
+          <div id="topoChart" class="chart"></div>
+          <div id="topoDetail" class="detail"><div class="muted pad">点击拓扑中的节点查看详情</div></div>
+        </div>
+        <div class="panel-title">流量时间线（近2小时 · 每分钟报文采样）</div>
+        <div id="histChart" class="chart-sm"></div>
+      </section>
+
+      <section id="tab-flows" class="page">
+        <div class="filterbar">
+          <input id="flowSearch" placeholder="搜索 IP / 端口 / 进程 / 域名…" class="search">
+          <select id="flowProto"><option value="">全部协议</option><option>TCP</option><option>UDP</option><option>ICMP</option></select>
+          <select id="flowTag"><option value="">全部标签</option><option value="IOC">IOC命中</option><option value="心跳">C2心跳</option><option value="横向相关">横向相关</option><option value="外传嫌疑">外传嫌疑</option></select>
+          <span class="muted" id="flowCount"></span>
+        </div>
+        <div class="tablewrap"><table id="flowTable">
+          <thead><tr><th>协议</th><th>来源</th><th>目的</th><th>服务</th><th>域名</th><th>进程</th><th>流量</th><th>报文</th><th>标签</th></tr></thead>
+          <tbody></tbody></table></div>
+        <div id="flowDetail"></div>
+      </section>
+
+      <section id="tab-dns" class="page">
+        <div class="tablewrap"><table id="dnsTable">
+          <thead><tr><th>域名</th><th>请求</th><th>NXDOMAIN</th><th>类型</th><th>最长标签</th><th>熵</th><th>解析IP</th><th>特征</th></tr></thead>
+          <tbody></tbody></table></div>
+      </section>
+
+      <section id="tab-alerts" class="page">
+        <div class="filterbar" id="sevFilter">
+          <span class="chip sev-all active" data-sev="">全部</span>
+          <span class="chip sev-critical" data-sev="critical">严重</span>
+          <span class="chip sev-high" data-sev="high">高危</span>
+          <span class="chip sev-medium" data-sev="medium">中危</span>
+          <span class="chip sev-low" data-sev="low">低危</span>
+        </div>
+        <div class="riskbar" id="riskBar"></div>
+        <div id="findingList"></div>
+      </section>
+
+      <section id="tab-system" class="page">
+        <div class="filterbar">
+          <button id="btnRefreshSys" class="btn">⟳ 重新采集</button>
+          <span class="muted" id="sysStatus"></span>
+          <span class="muted">⚠ 一键处置需以管理员运行; 处置前请确认条目非业务功能</span>
+        </div>
+        <div id="systemView"></div>
+      </section>
+
+      <section id="tab-attack" class="page">
+        <div class="tablewrap"><table id="attackTable">
+          <thead><tr><th>技术ID</th><th>技术名称</th><th>战术</th><th>命中次数</th><th>相关告警</th></tr></thead>
+          <tbody></tbody></table></div>
+      </section>
+
+      <section id="tab-family" class="page">
+        <div class="filterbar">
+          <input id="familySearch" placeholder="搜索家族/别名/类别…" class="search">
+          <div id="familyCats"></div>
+        </div>
+        <div id="familyGrid" class="family-grid"></div>
+      </section>
+
+      <section id="tab-iocs" class="page">
+        <div class="iocs-grid">
+          <div><h3>恶意IP（每行一个）</h3><textarea id="iocIps" rows="8" spellcheck="false"></textarea></div>
+          <div><h3>恶意域名（每行一个, 支持后缀）</h3><textarea id="iocDomains" rows="8" spellcheck="false"></textarea></div>
+          <div><h3>恶意进程名（每行一个）</h3><textarea id="iocProcs" rows="8" spellcheck="false"></textarea></div>
+          <div><h3>文件哈希 sha256/md5（每行一个）</h3><textarea id="iocHashes" rows="8" spellcheck="false"></textarea></div>
+        </div>
+        <div class="filterbar">
+          <button id="btnSaveIocs" class="btn primary">保存IOC（立即生效）</button>
+          <span class="muted" id="iocMsg"></span>
+        </div>
+      </section>
+
+      <section id="tab-respond" class="page">
+        <div class="respond-grid">
+          <div>
+            <div class="filterbar">
+              <button id="btnCopyResp" class="btn">复制脚本</button>
+              <a class="btn" id="dlBat" href="/api/respond?fmt=bat" download="aptguard处置.bat">下载处置.bat</a>
+              <a class="btn" id="dlPs1" href="/api/respond?fmt=ps1" download="aptguard处置.ps1">下载处置.ps1</a>
+              <span class="muted">⚠ 请先逐条人工确认再执行</span>
+            </div>
+            <pre id="respScript" class="code"></pre>
+          </div>
+          <div>
+            <div class="sidebox">
+              <h3>🧹 工具痕迹清理</h3>
+              <div class="sidebox-body">
+                <p class="muted">分析处置完成后, 在项目目录运行 <b>clean.bat</b> 一键清理:</p>
+                <ul class="muted">
+                  <li>停止运行实例, 删除抓包/取证/缓存等运行痕迹</li>
+                  <li>可选: 连同工具本体一并删除(卸载)</li>
+                  <li>处置产生的痕迹(隔离目录 APTGuard_Quarantine、防火墙规则)可用下方处置日志核对后手工处理</li>
+                </ul>
+              </div>
+            </div>
+            <div class="sidebox">
+              <h3>📋 处置执行日志</h3>
+              <div class="sidebox-body tablewrap-thin"><table id="actionLogTable">
+                <thead><tr><th>时间</th><th>动作</th><th>结果</th></tr></thead>
+                <tbody></tbody></table></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+</div>
+
+<div id="modalBack" class="modal-back hidden">
+  <div class="modal" id="modalBox">
+    <h3 id="modalTitle">确认处置</h3>
+    <div id="modalBody"></div>
+    <div class="modal-foot">
+      <button id="modalCancel" class="btn">取消</button>
+      <button id="modalOk" class="btn danger">确认执行</button>
+    </div>
+  </div>
+</div>
+<div id="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

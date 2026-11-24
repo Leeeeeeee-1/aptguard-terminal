@@ -1,0 +1,195 @@
+# APTGuard — 终端 APT 流量可视化分析与取证处置工具
+
+部署于 **Windows 7/8/10/11** 终端的单机防御性分析工具。自动抓取本机网络流量与系统取证数据（日志/注册表/启动项/进程），以**关系拓扑图**可视化访问与请求关系，自动研判 APT 攻击痕迹并生成**处置脚本**。
+
+> 仅用于授权范围内的安全检测与应急响应，请勿用于非法用途。
+
+---
+
+## 功能总览
+
+| 模块 | 说明 |
+|---|---|
+| 流量抓包 | Scapy + Npcap 实时抓包；支持离线导入 pcap/pcapng 分析 |
+| 访问拓扑 | 本机—进程—域名—远端IP 关系图（ECharts 力导向），威胁节点红色高亮 |
+| 会话分析 | 五元组聚合、字节/报文统计、进程归属（netstat 采样关联）、间隔序列 |
+| DNS 分析 | 域名统计、解析映射、TXT/熵特征，**DNS隧道/DGA 判定** |
+| 网络研判 | **C2 心跳检测**（周期规律度+最短持续时长）、内网横向扫描（滑动时间窗）、**纵向端口扫描**、出站大流量外传、IOC 匹配 |
+| 系统取证 | 事件日志(wevtutil)、注册表自启动(reg)、计划任务/WMI订阅/IFEO/LSA/服务DLL/hosts/防火墙/Prefetch/进程 |
+| 威胁研判 | 规则引擎 + **MITRE ATT&CK 映射**、风险评分、仿冒进程名检测 |
+| **一键处置** | 告警/取证条目旁直接点击执行: 删启动项、删除计划任务、禁用服务、删IFEO/WMI、隔离文件、封禁IP、删除账户等（带二次确认+审计日志，全部写入 `data/action_log.json`） |
+| **家族知识库** | 内置 APT组织/C2框架/远控RAT/勒索/Webshell/挖矿 等家族信息, 与告警自动关联, 告警旁直接提示"疑似家族" |
+| **情报跳转** | 内置 VirusTotal/微步/奇安信TI/360TI/AbuseIPDB/Shodan/OTX/urlscan/MalwareBazaar 等一键跳转 |
+| 处置脚本 | 每条告警附处置命令，一键生成 `处置.bat` / `处置.ps1` |
+| 报告 | 自包含 HTML 报告（拓扑图+告警+取证摘要+处置清单），可离线归档 |
+| IOC 管理 | 界面维护恶意 IP/域名/进程名/文件哈希，保存即时生效 |
+| **痕迹清理** | `clean.bat` / `python main.py --cleanup`: 停实例、删抓包/取证/缓存痕迹, 可选连工具一起卸载 |
+
+## 界面预览（演示模式）
+
+```
+python main.py --demo
+```
+
+自动生成一段含 **C2心跳/DNS隧道/DGA/横向SMB扫描/数据外传** 的合成流量 pcap + 一份模拟的 Windows 取证快照，完整预览全部分析能力（无需 Windows/Npcap）。
+
+---
+
+## 一、环境要求
+
+| 项目 | Win7 / Win8 | Win10 / Win11 |
+|---|---|---|
+| Python | **3.8.10**（最后一个支持 Win7 的版本） | 3.8+ 均可 |
+| 抓包驱动 | [Npcap](https://npcap.com/#download) 1.x（支持 Win7） | 同左 |
+| 浏览器 | Chrome/Firefox for Win7 | Edge/Chrome 均可 |
+| 权限 | **管理员**（抓包 + Security 日志读取必需） | 同左 |
+
+- 离线/内网环境：ECharts 已内置本地文件（`aptguard/web/echarts.min.js`），运行期**无需外网**。
+- 不安装 Npcap 也可运行：仅实时抓包不可用，离线 pcap 分析与系统取证不受影响。
+
+## 二、安装
+
+```bat
+:: 1. 安装 Python（勾选 Add Python to PATH）
+::    Win7: https://www.python.org/downloads/release/python-3810/
+
+:: 2. 安装 Npcap（安装时勾选 "Install Npcap in WinPcap API-compatible Mode"）
+
+:: 3. 安装依赖（双击即可）
+install.bat
+:: 或手动:
+python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+```
+
+离线安装（无外网机器）：在联网机器上
+
+```bat
+python -m pip download -r requirements.txt -d wheels/ -i https://pypi.tuna.tsinghua.edu.cn/simple
+:: 拷贝 wheels/ 与整个项目目录到目标机
+python -m pip install --no-index --find-links=wheels/ -r requirements.txt
+```
+
+## 三、运行
+
+```bat
+:: 双击 run.bat 即可 —— 自动请求管理员权限(UAC弹窗点"是"), 自动补装缺失依赖
+run.bat
+```
+
+安装成功后桌面会生成 **APTGuard** 快捷方式。
+
+或命令行：
+
+```bat
+python main.py                     正常模式：自动取证采集 + 开始抓包 + 打开界面
+python main.py --demo              演示模式（合成数据预览）
+python main.py --pcap x.pcap       离线分析 pcap 文件
+python main.py --no-capture        不抓包，仅系统取证
+python main.py --collect-only      仅导出取证JSON后退出
+python main.py --cleanup           清理工具运行痕迹(停实例/删抓包与取证数据/清缓存)
+python main.py --iface "以太网"    指定网卡
+python main.py --port 8080         指定Web端口
+```
+
+启动后自动打开浏览器 `http://127.0.0.1:5000`。
+
+**用完清理痕迹**：分析处置完成后运行项目目录下的 [clean.bat](clean.bat) —— 停止实例、删除 `captures/ data/ __pycache__` 等运行痕迹，可选连工具目录一起删除（卸载）。一键处置产生的痕迹（隔离目录 `APTGuard_Quarantine`、防火墙规则、处置日志 `data/action_log.json`）可在界面"处置方案→处置执行日志"核对后手工处理。
+
+## 四、使用流程（APT 分析工作流）
+
+1. **抓包/导入** —— 正常模式自动开始抓包；也可在界面右上角导入已有的 pcap（如 Wireshark 3.6 于 Win7 导出的文件）。
+2. **采集取证** —— 启动时自动采集一次；可随时点击【采集系统取证】刷新（约 10~60 秒）。
+3. **拓扑总览** —— 查看访问关系：蓝色=正常远端，红色=告警关联节点；勾选"仅告警相关"聚焦威胁链路；点击节点查看关联会话与进程。
+4. **告警与IOC** —— 按严重级过滤，每条告警含证据、ATT&CK 映射、处置建议与可复制命令。
+5. **系统取证** —— 检查进程/Run键/计划任务/WMI/IFEO/LSA/服务DLL/事件日志等持久化与入侵痕迹。
+6. **处置方案** —— 复核自动生成的处置脚本，逐条确认后在管理员环境执行；脚本会封禁恶意IP、删除持久化项、隔离文件。
+7. **生成报告** —— 导出自包含 HTML 报告归档或上报。
+
+### 检测能力对照（MITRE ATT&CK 节选）
+
+| 行为 | 技术 |
+|---|---|
+| C2 心跳回连 / Web C2 / DNS 隧道 | T1071 / T1071.001 / T1071.004 |
+| DGA 域名探测（全量NXDOMAIN+标签熵过滤） | T1568.002 |
+| SMB/RDP/RPC/WinRM 横向与扫描（时间窗内） | T1021.002 / .001 / .003 / .006 |
+| 纵向端口扫描（单目标多端口） | T1046 |
+| 出站大流量外传 | T1041 |
+| Run键/启动文件夹 / 计划任务 / 服务 / WMI订阅 / IFEO / SSP | T1547.001 / T1053.005 / T1543.003 / T1546.005 / T1546.012 / T1547.005 |
+| 口令爆破 / 新增账户 / 提权组变更 | T1110 / T1136.001 / T1098 |
+| 清审计日志 / 仿冒系统进程 / 隐藏PS执行 | T1070.001 / T1036 / T1059.001 |
+
+## 五、配置
+
+**config.json**（主要阈值）：
+
+```jsonc
+"analysis": {
+  "beacon_min_packets": 12,      // 心跳判定最少出站报文
+  "beacon_min_interval": 5,      // 心跳周期下限(秒)
+  "beacon_max_interval": 900,    // 心跳周期上限(秒)
+  "beacon_max_cv": 0.5,          // 间隔变异系数(越小=越规律)
+  "beacon_min_duration": 60,     // 心跳最短持续秒数(排除短burst误报)
+  "exfil_bytes": 104857600,      // 外传告警阈值(默认100MB, 仅统计出站字节)
+  "lateral_min_hosts": 10,       // 横向扫描主机数阈值
+  "lateral_window_sec": 600,     // 横向/纵向扫描滑动时间窗(秒)
+  "vertical_min_ports": 30,      // 纵向扫描: 单目标不同端口数阈值
+  "dns_tunnel_min_label": 28,    // DNS隧道: 最长子域长度
+  "dns_tunnel_min_entropy": 3.2, // DNS隧道: 子域熵
+  "dga_min_nxdomain": 12,        // DGA: 高熵NXDOMAIN域名个数阈值
+  "dga_min_entropy": 2.6         // DGA: 标签熵下限(排除手误/正常NXDOMAIN)
+},
+"whitelist_domains": [...],      // 白名单域名(不参与心跳/DNS告警)
+"beacon_port_blacklist": [53, 123, ...]
+```
+
+**iocs.json**（威胁情报，界面"情报IOC"页可编辑）：
+
+```json
+{
+  "ips": ["1.2.3.4"],
+  "domains": ["evil.com"],
+  "process_names": ["svch0st.exe"],
+  "file_hashes": ["<sha256/md5小写>"]
+}
+```
+
+## 六、数据与文件
+
+```
+aptguard/
+├── main.py                 入口
+├── config.json / iocs.json 配置与IOC
+├── run.bat / install.bat   Windows 启动/安装
+├── aptguard/               后端包(analyzer/collectors/web...)
+│   └── web/                界面(index/app/echarts本地文件)
+├── captures/               运行时: 上传的pcap/演示pcap
+└── data/                   --collect-only 导出的取证JSON
+```
+
+内存中流表上限 12 万条（LRU，活跃长连接优先保留）；pcap 导入不落库，重启即清。
+
+`captures/`、`data/` 为运行时目录（已加入 `.gitignore`，演示 pcap 缺失时自动重建）。
+
+## 六点五、测试
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+19 例回归测试，覆盖：处置参数校验（IP/账户/WMI名）、处置脚本注入防护、检测模型（出站外传/时间窗横向/纵向扫描/DGA熵/心跳方向）、缓存失效、热路径增量统计。不依赖 Windows/Npcap，在任意平台可跑。
+
+## 七、常见问题
+
+| 现象 | 处理 |
+|---|---|
+| 抓包启动失败/无报文 | 未装 Npcap 或未用管理员运行；`net start npcap` 后重试 |
+| 界面提示 scapy 不可用 | `pip install scapy==2.5.1`，Win7 确认 Python 3.8 |
+| Security 日志为空 | 非管理员运行，或审计策略未开启（`secpol.msc` → 审核登录事件） |
+| 进程归属为空 | 进程归属来自 netstat 采样，实时抓包时每10秒关联一次；pcap 离线导入无此数据 |
+| pip 安装超时(Win7) | 使用清华镜像并加 `--trusted-host`，或离线 wheel 安装 |
+| 杀毒软件告警 | 工具调用 reg/wevtutil/netsh 属取证常规操作，加入信任目录即可 |
+
+## 八、说明
+
+- 本工具为**主机侧**分析：拓扑中的"本机"即部署终端；多终端场景可分别部署，统一在 SOC 侧汇总报告。
+- 所有分析在本地完成，不上传任何数据；如需集中上报，可将 `data/` 与生成的报告归档至内网平台。

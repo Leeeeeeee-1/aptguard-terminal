@@ -1,0 +1,23 @@
+# 运行时产物
+captures/*
+!captures/.gitkeep
+data/*
+!data/.gitkeep
+aptguard.pid
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.venv/
+venv/
+wheels/
+
+# 离线安装产物
+*.egg-info/
+
+# 系统/编辑器
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
