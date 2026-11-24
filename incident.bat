@@ -1,6 +1,6 @@
 @echo off
-chcp 65001 >nul
-title APTGuard åº”æ€¥ä¸€é”®
+chcp 936 >nul
+title APTGuard Ó¦¼±Ò»¼ü
 cd /d "%~dp0"
 if not exist config.json copy /Y config.example.json config.json >nul
 if not exist iocs.json copy /Y iocs.example.json iocs.json >nul
@@ -12,6 +12,6 @@ if %errorlevel% neq 0 (
     exit /b
 )
 
-echo [i] åº”æ€¥æ¨¡å¼: å¿«é‡‡ + æŠ“åŒ…120ç§’ + æœ¬åœ°æƒ…æŠ¥å¯ŒåŒ– + è‡ªåŠ¨æŠ¥å‘Š
+echo [i] Ó¦¼±Ä£Ê½: ¿ì²É + ×¥°ü120Ãë + ±¾µØÇé±¨¸»»¯ + ×Ô¶¯±¨¸æ
 python main.py --incident --duration 120
 pause

@@ -1,21 +1,21 @@
 @echo off
-chcp 65001 >nul
-title APTGuard ä¸€é”®æ‰“åŒ…(ç»¿è‰²ç‰ˆ)
+chcp 936 >nul
+title APTGuard Ò»¼ü´ò°ü(ÂÌÉ«°æ)
 cd /d "%~dp0"
 
 echo ============================================
-echo  APTGuard ä¸€é”®æ‰“åŒ… - è¾“å‡º Windows ç»¿è‰²ç‰ˆ zip
+echo  APTGuard Ò»¼ü´ò°ü - Êä³ö Windows ÂÌÉ«°æ zip
 echo ============================================
 echo.
 
 where python >nul 2>nul
 if errorlevel 1 (
-  echo [!] æœªæ‰¾åˆ° Python, è¯·å…ˆå®‰è£… Python 3.8+ å¹¶åŠ å…¥ PATH
+  echo [!] Î´ÕÒµ½ Python, ÇëÏÈ°²×° Python 3.8+ ²¢¼ÓÈë PATH
   pause
   exit /b 1
 )
 
-echo [1/4] å®‰è£…ä¾èµ–(æ¸…åé•œåƒ)...
+echo [1/4] °²×°ÒÀÀµ(Çå»ª¾µÏñ)...
 python -m pip install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
 for /f %%v in ('python -c "import sys;print(sys.version_info[1])"') do set "PYMINOR=%%v"
@@ -25,12 +25,12 @@ if %PYMINOR% GEQ 11 (
   python -m pip install "pyinstaller>=5,<6" -i https://pypi.tuna.tsinghua.edu.cn/simple
 )
 if errorlevel 1 (
-  echo [!] ä¾èµ–å®‰è£…å¤±è´¥
+  echo [!] ÒÀÀµ°²×°Ê§°Ü
   pause
   exit /b 1
 )
 
-echo [2/4] æ¸…ç†æ—§æ„å»ºå¹¶ç”Ÿæˆå‡€åŒ–æ¨¡æ¿...
+echo [2/4] ÇåÀí¾É¹¹½¨²¢Éú³É¾»»¯Ä£°å...
 if exist build rmdir /s /q build
 if exist dist rmdir /s /q dist
 if exist .packaged rmdir /s /q .packaged
@@ -39,26 +39,26 @@ copy /Y config.example.json .packaged\config.json >nul
 copy /Y iocs.example.json .packaged\iocs.json >nul
 python -c "import json;d=json.load(open('.packaged/config.json'));assert not d.get('intel',{}).get('api_key'), 'packaged config contains api_key'"
 if errorlevel 1 (
-  echo [!] å‡€åŒ–é…ç½®æ ¡éªŒå¤±è´¥
+  echo [!] ¾»»¯ÅäÖÃĞ£ÑéÊ§°Ü
   pause
   exit /b 1
 )
 
-echo [3/4] PyInstaller æ‰“åŒ…(onefile å•æ–‡ä»¶ exe)...
+echo [3/4] PyInstaller ´ò°ü(onefile µ¥ÎÄ¼ş exe)...
 pyinstaller --noconfirm --clean APTGuard.spec
 if errorlevel 1 (
-  echo [!] æ‰“åŒ…å¤±è´¥
+  echo [!] ´ò°üÊ§°Ü
   pause
   exit /b 1
 )
 if not exist dist\APTGuard.exe (
-  echo [!] æœªæ‰¾åˆ° dist\APTGuard.exe, æ‰“åŒ…å¼‚å¸¸
+  echo [!] Î´ÕÒµ½ dist\APTGuard.exe, ´ò°üÒì³£
   pause
   exit /b 1
 )
 
-echo [4/4] æ•´ç†åˆ†å‘åŒ…...
-rem onefile: exe è‡ªå¸¦è¿è¡Œæ—¶, é…ç½®/IOC å·²å†…åµŒ; ç°åœºå¯æ”¹çš„é…ç½®æ–‡ä»¶éšåŒ…é™„å¸¦
+echo [4/4] ÕûÀí·Ö·¢°ü...
+rem onefile: exe ×Ô´øÔËĞĞÊ±, ÅäÖÃ/IOC ÒÑÄÚÇ¶; ÏÖ³¡¿É¸ÄµÄÅäÖÃÎÄ¼şËæ°ü¸½´ø
 mkdir dist\release 2>nul
 copy /Y dist\APTGuard.exe dist\release\ >nul
 copy /Y .packaged\config.json dist\release\config.json >nul
@@ -69,15 +69,15 @@ mkdir dist\release\captures 2>nul
 mkdir dist\release\data 2>nul
 powershell -NoProfile -Command "Compress-Archive -Path 'dist\release\*' -DestinationPath 'dist\APTGuard-green-win.zip' -Force"
 if errorlevel 1 (
-  echo [!] zip ç”Ÿæˆå¤±è´¥, ä½† dist\APTGuard.exe å·²å¯ç”¨
+  echo [!] zip Éú³ÉÊ§°Ü, µ« dist\APTGuard.exe ÒÑ¿ÉÓÃ
 ) else (
-  echo [OK] å•æ–‡ä»¶ exe: dist\APTGuard.exe
-  echo [OK] ç»¿è‰²ç‰ˆ zip: dist\APTGuard-green-win.zip
+  echo [OK] µ¥ÎÄ¼ş exe: dist\APTGuard.exe
+  echo [OK] ÂÌÉ«°æ zip: dist\APTGuard-green-win.zip
 )
 
 echo.
-echo è¿è¡Œæ–¹å¼: è§£å‹ååŒå‡» APTGuard.exe
-echo å‰ç½®æ¡ä»¶: ç›®æ ‡æœºéœ€å®‰è£… Npcap(å®æ—¶æŠ“åŒ…å¿…éœ€; ç¦»çº¿pcapåˆ†æä¸ç³»ç»Ÿå–è¯ä¸éœ€è¦)
-echo å¤‡æ³¨: å¦‚éœ€ setup.exe å®‰è£…åŒ…, åœ¨ Windows å¦è£… Inno Setup åç¼–è¯‘ installer.iss
+echo ÔËĞĞ·½Ê½: ½âÑ¹ºóË«»÷ APTGuard.exe
+echo Ç°ÖÃÌõ¼ş: Ä¿±ê»úĞè°²×° Npcap(ÊµÊ±×¥°ü±ØĞè; ÀëÏßpcap·ÖÎöÓëÏµÍ³È¡Ö¤²»ĞèÒª)
+echo ±¸×¢: ÈçĞè setup.exe °²×°°ü, ÔÚ Windows Áí×° Inno Setup ºó±àÒë installer.iss
 echo.
 pause

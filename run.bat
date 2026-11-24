@@ -5,33 +5,33 @@ cd /d "%~dp0"
 if not exist config.json copy /Y config.example.json config.json >nul
 if not exist iocs.json copy /Y iocs.example.json iocs.json >nul
 
-rem ===== è‡ªåŠ¨è¯·æ±‚ç®¡ç†å‘˜æƒé™(æŠ“åŒ…/Securityæ—¥å¿—/ä¸€é”®å¤„ç½®å‡éœ€è¦) =====
+rem ===== ×Ô¶¯ÇëÇó¹ÜÀíÔ±È¨ÏŞ(×¥°ü/SecurityÈÕÖ¾/Ò»¼ü´¦ÖÃ¾ùĞèÒª) =====
 fltmc >nul 2>&1
 if %errorlevel% neq 0 (
-    echo [i] æ­£åœ¨è¯·æ±‚ç®¡ç†å‘˜æƒé™, è¯·åœ¨å¼¹çª—ä¸­ç‚¹å‡»"æ˜¯"...
+    echo [i] ÕıÔÚÇëÇó¹ÜÀíÔ±È¨ÏŞ, ÇëÔÚµ¯´°ÖĞµã»÷"ÊÇ"...
     set "APTGUARD_SELF=%~f0"
     powershell -NoProfile -Command "Start-Process -FilePath $env:APTGUARD_SELF -Verb RunAs" >nul 2>nul
     exit /b
 )
 
-rem ===== æ£€æŸ¥ Python =====
+rem ===== ¼ì²é Python =====
 where python >nul 2>nul
 if %errorlevel% neq 0 (
-    echo [!] æœªæ‰¾åˆ° python, è¯·å…ˆå®‰è£… Python 3.8+ å¹¶å‹¾é€‰ "Add to PATH"ã€‚
-    echo     Win7 è¯·å®‰è£… Python 3.8.10: https://www.python.org/downloads/release/python-3810/
-    echo     å®‰è£…ååŒå‡» install.bat å®Œæˆä¾èµ–å®‰è£…ã€‚
+    echo [!] Î´ÕÒµ½ python, ÇëÏÈ°²×° Python 3.8+ ²¢¹´Ñ¡ "Add to PATH"¡£
+    echo     Win7 Çë°²×° Python 3.8.10: https://www.python.org/downloads/release/python-3810/
+    echo     °²×°ºóË«»÷ install.bat Íê³ÉÒÀÀµ°²×°¡£
     pause
     exit /b 1
 )
 
-rem ===== æ£€æŸ¥ä¾èµ–, ç¼ºå¤±åˆ™è‡ªåŠ¨å®‰è£… =====
+rem ===== ¼ì²éÒÀÀµ, È±Ê§Ôò×Ô¶¯°²×° =====
 python -c "import flask,scapy,psutil" >nul 2>nul
 if %errorlevel% neq 0 (
-    echo [i] é¦–æ¬¡è¿è¡Œ: è‡ªåŠ¨å®‰è£…ä¾èµ–(æ¸…åé•œåƒ)...
+    echo [i] Ê×´ÎÔËĞĞ: ×Ô¶¯°²×°ÒÀÀµ(Çå»ª¾µÏñ)...
     set APTGUARD_NO_PAUSE=1
     call install.bat
 )
 
-echo [i] å¯åŠ¨ APTGuard (å…³é—­æœ¬çª—å£å³åœæ­¢; ç—•è¿¹æ¸…ç†è¯·è¿è¡Œ clean.bat)...
+echo [i] Æô¶¯ APTGuard (¹Ø±Õ±¾´°¿Ú¼´Í£Ö¹; ºÛ¼£ÇåÀíÇëÔËĞĞ clean.bat)...
 python main.py
 pause

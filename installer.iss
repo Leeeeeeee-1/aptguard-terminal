@@ -1,4 +1,4 @@
-; APTGuard Inno Setup 安装包脚本(可选)
+﻿; APTGuard Inno Setup 安装包脚本(可选)
 ; 用法: 先运行 build.bat 生成 dist\APTGuard, 再用 Inno Setup 编译本文件
 ; 注意: 本工具为应急取证工具, 默认安装到独立目录, 不写系统目录/注册表自启动
 

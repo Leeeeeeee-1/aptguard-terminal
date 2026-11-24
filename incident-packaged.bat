@@ -1,5 +1,5 @@
 @echo off
-chcp 65001 >nul
-title APTGuard åº”æ€¥ä¸€é”®
+chcp 936 >nul
+title APTGuard Ó¦¼±Ò»¼ü
 cd /d "%~dp0"
 start "" "%~dp0APTGuard.exe" --incident --duration 120
