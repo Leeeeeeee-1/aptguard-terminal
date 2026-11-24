@@ -61,19 +61,31 @@ def analyze(table, dns, config, iocs):
                 commands=["netsh advfirewall firewall add rule name=\"APTDeny_%s\" dir=out action=block remoteip=%s" % (rip, rip)],
                 actions=[_act("block_ip_out", "封禁IOC地址 %s 出站" % rip, ip=rip)],
                 intel={"ips": [rip], "domains": [host] if host else []}))
+        # 共享CDN/云IP上恶意域名往往不是主域名(reverse只取解析最多者),
+        # 必须检查该IP关联的全部域名, 否则漏报。命中的域名合并为一条告警避免刷屏。
+        hits = []
+        for dom in dns.domains_for_ip(rip):
+            m = domain_suffix_match(dom, ioc_domains)
+            if m:
+                hits.append((dom, m))
         hit_dom = domain_suffix_match(host, ioc_domains)
-        if hit_dom:
+        if hit_dom and not hits:
+            hits.append((host, hit_dom))
+        if hits:
             _tag(f, "IOC")
             f["ioc"] = True
+            dom_list = sorted({d for d, _ in hits})
             findings.append(finding(
                 "critical", "访问威胁情报IOC域名", "T1071.001",
-                description="域名 %s 命中IOC名单(规则: %s)" % (host, hit_dom),
+                description="域名 %s 命中IOC名单(规则: %s)" % (
+                    ", ".join(dom_list[:3]), hits[0][1]),
                 evidence=["目标: %s (%s)" % (rip, host),
+                          "命中IOC域名: %s" % ", ".join(dom_list[:5]),
                           "进程: %s" % (f["process"] or "未知")],
                 recommendation="封禁该域名解析与对应IP, 排查解析来源进程。",
                 commands=["netsh advfirewall firewall add rule name=\"APTDeny_%s\" dir=out action=block remoteip=%s" % (rip, rip)],
                 actions=[_act("block_ip_out", "封禁IOC域名对应IP %s" % rip, ip=rip)],
-                intel={"ips": [rip], "domains": [host]}))
+                intel={"ips": [rip], "domains": dom_list[:5]}))
 
     # ------------------------------------------------ C2 心跳(beacon)
     groups = defaultdict(list)
@@ -171,6 +183,11 @@ def analyze(table, dns, config, iocs):
             continue
         if f["last"] < t_ref - window:
             continue
+        # 只看本机主动发起的扫描: 源IP必须是本机。
+        # 本机作为服务端被扫时 dst_ip 是本机而 src_ip 是外部扫描器,
+        # 此时 local_ip 也是本机(本端), 靠 local_ip 无法区分, 必须用 src_ip。
+        if f["src_ip"] not in host_ips:  # 外部主动连本机 = 被扫, 不计入本机扫描
+            continue
         vert_ports[rip].add(rport)
     min_ports = int(thr.get("vertical_min_ports", 30))
     scanned_ips = set()  # 已报纵向扫描的目标, 供SYN扫描去重
@@ -199,7 +216,9 @@ def analyze(table, dns, config, iocs):
     for rip, ports in vert_ports.items():
         if rip in scanned_ips:
             continue
-        rel = [f for f in flows if (f.get("remote_ip") or f["dst_ip"]) == rip]
+        rel = [f for f in flows
+               if (f.get("remote_ip") or f["dst_ip"]) == rip
+               and f["src_ip"] in host_ips]
         total_rst = sum(f["rst"] for f in rel)
         total_pkts = sum(f["packets"] for f in rel)
         if total_rst < rst_min or total_pkts <= 0 or total_rst / total_pkts < rst_ratio:

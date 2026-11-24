@@ -76,12 +76,14 @@ class AppState(object):
         for f in findings:
             intel = f.get("intel") or {}
             # 证据首行纳入去重键: 区分不同artifact(如不同Run键/不同任务),
-            # 否则 intel 为空的系统告警会被错误合并, 丢失独立的一键处置按钮
-            ev0 = (f.get("evidence") or [""])[0]
+            # 否则 intel 为空的系统告警会被错误合并, 丢失独立的一键处置按钮。
+            # 但 intel 有目标(IP/域名)时 ev0 会拆开同一目标的多条会话(如大流量外传
+            # 同一IP不同端口), 此时靠 intel 区分目标即可, 不纳入 ev0。
+            targets = (tuple(sorted(intel.get("ips", []))),
+                       tuple(sorted(intel.get("domains", []))))
+            ev0 = (f.get("evidence") or [""])[0] if not any(targets) else ""
             key = (f["title"], f.get("attack", {}).get("id", ""),
-                   tuple(sorted(intel.get("ips", []))),
-                   tuple(sorted(intel.get("domains", []))),
-                   ev0[:80])
+                   targets[0], targets[1], ev0[:80])
             if key in seen:
                 old = seen[key]
                 for e in f.get("evidence") or []:

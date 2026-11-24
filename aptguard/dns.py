@@ -121,6 +121,20 @@ class DnsTracker(object):
             if len(s) < 50:
                 s.add(host.lower())
 
+    def domains_for_ip(self, ip, limit=30):
+        """IP -> 关联的全部域名(按解析次数降序)。供IOC域名匹配使用——
+        共享CDN/云IP上恶意域名往往不是主域名, 只看reverse会漏报。"""
+        if not ip:
+            return []
+        with self.lock:
+            cnt = self.ip_domain_counts.get(ip) or {}
+            doms = sorted(cnt, key=lambda d: (-cnt[d], len(d)))
+            if not doms:
+                doms = sorted(self.ip_domains.get(ip) or ())
+            if not doms:
+                doms = sorted(self.http_hosts.get(ip) or ())
+            return doms[:limit]
+
     def reverse(self, ip):
         """IP -> 主域名。优先取解析次数最多者(共享CDN IP上更可能是真实服务),
         次数相同取较短者; 无解析记录时回退 HTTP Host。

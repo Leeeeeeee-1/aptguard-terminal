@@ -343,6 +343,50 @@ class TestNewRules(unittest.TestCase):
         self.assertFalse(any("非工作时间RDP登录" in f["title"] for f in fs2))
 
 
+class TestDetectionCorrectness(unittest.TestCase):
+    def test_ioc_domain_on_shared_ip(self):
+        # 恶意域名不是共享IP的主域名时也必须命中(旧版只查reverse主域名->漏报)
+        cfg = new_config()
+        dns = DnsTracker()
+        dns.ip_domains["1.2.3.4"] = {"normal-cdn.com", "evil.com"}
+        dns.ip_domain_counts["1.2.3.4"] = {"normal-cdn.com": 100, "evil.com": 1}
+        t = new_table()
+        make_flow(t, HOST, "1.2.3.4", 50000, 443, last=NOW)
+        cfg.save_iocs({"domains": ["evil.com"]})
+        fs = analyzer.analyze(t, dns, cfg, cfg.iocs())
+        self.assertTrue(any("IOC域名" in f["title"] for f in fs))
+
+    def test_dedup_same_target_multi_flows(self):
+        # 同一目标的多条大流量会话应合并为1条(去重键不应被ev0拆开)
+        from aptguard.server import AppState
+        from aptguard.capture import CaptureEngine
+        cfg = new_config()
+        t, dns = new_table(), DnsTracker()
+        eng = CaptureEngine(t, dns)
+        t.set_host_ips({HOST})
+        st = AppState(cfg, t, dns, eng)
+        for i in range(3):
+            make_flow(t, HOST, "5.5.5.5", 50000 + i, 443,
+                      nbytes=150 * 1024 * 1024, out=150 * 1024 * 1024, last=NOW + i)
+        fs = st.all_findings()
+        self.assertEqual(sum("单会话大流量外传" in f["title"] for f in fs), 1)
+
+    def test_inbound_scan_not_reported_as_outbound(self):
+        # 外部扫本机40端口: 不应报成"本机纵向扫描"
+        cfg = new_config()
+        t = new_table()
+        for p in range(1000, 1040):
+            make_flow(t, "6.6.6.6", HOST, 40000 + p, p, last=NOW)
+        fs = analyzer.analyze(t, DnsTracker(), cfg, cfg.iocs())
+        self.assertFalse(any("纵向" in f["title"] for f in fs))
+        # 本机主动扫仍应报
+        t2 = new_table()
+        for p in range(1000, 1040):
+            make_flow(t2, HOST, "8.8.8.8", 40000 + p, p, last=NOW)
+        fs2 = analyzer.analyze(t2, DnsTracker(), cfg, cfg.iocs())
+        self.assertTrue(any("纵向" in f["title"] for f in fs2))
+
+
 class TestFalsePositiveFixes(unittest.TestCase):
     def test_dns_fast_poll_not_beacon(self):
         cfg = new_config()
