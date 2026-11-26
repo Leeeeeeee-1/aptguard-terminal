@@ -109,7 +109,10 @@ def cluster(findings, window=300):
     # 补充: 同一时间窗内出现密集高危告警且覆盖多攻击阶段时, 即便无共享实体,
     # 也视为一次并发入侵事件(如同主机同时出现持久化+凭据+执行痕迹)。
     # 限制: 仅 cluster 内未被覆盖的告警, 且要求严重/高危占多数, 避免把批量同类告警误聚。
-    uncovered = sorted(i for i in range(len(findings)) if not any(i in c for c in clusters))
+    covered = set()
+    for c in clusters:
+        covered.update(c)
+    uncovered = sorted(i for i in range(len(findings)) if i not in covered)
     if len(uncovered) >= 3:
         severe = [i for i in uncovered
                   if findings[i].get("severity") in ("critical", "high")]

@@ -801,9 +801,11 @@ async function renderChains() {
     const confColor = {"高": "#ff4d5e", "中": "#ff9f43", "低": "#4ea8ff"};
     view.innerHTML = state.chains.map((c, i) => {
       const stages = (c.stages || []).map(s => '<span class="ack">' + esc(s) + '</span>').join(' → ');
-      const rows = (c.findings || []).map(f =>
-        '<li><span class="sevtag ' + f.severity + '">' + esc(SEV_CN[f.severity] || f.severity) +
-        '</span> ' + esc(f.title) + ' <span class="muted">' + esc(fmtTs(f.time)) + '</span></li>').join('');
+      const rows = (c.findings || []).map(f => {
+        const sev = SEV_CN[f.severity] ? f.severity : "low";
+        return '<li><span class="sevtag ' + sev + '">' + esc(SEV_CN[sev]) +
+          '</span> ' + esc(f.title) + ' <span class="muted">' + esc(fmtTs(f.time)) + '</span></li>';
+      }).join('');
       const ents = (c.entities || []).slice(0, 12).map(e => esc(e[1])).join(', ');
       return '<div class="finding ' + (c.confidence === '高' ? 'critical' : c.confidence === '中' ? 'high' : 'medium') + '" style="margin-bottom:10px">' +
         '<div class="head"><span class="title">攻击链 #' + (i + 1) + ': ' + stages + '</span>' +
