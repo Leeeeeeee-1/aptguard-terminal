@@ -56,7 +56,11 @@ def build_report(state):
     except Exception:
         pass
 
-    payload = json.dumps(data, ensure_ascii=False, default=str).replace("</", "<\\/")
+    # </ 防闭合script; U+2028/2029 防Win7老版JS引擎把JSON字符串当换行
+    payload = (json.dumps(data, ensure_ascii=False, default=str)
+               .replace("</", "<\\/")
+               .replace("\u2028", "\\u2028")
+               .replace("\u2029", "\\u2029"))
 
     tpl = _TEMPLATE.replace("__ECHARTS__", echarts_js).replace("__DATA__", payload)
     return tpl

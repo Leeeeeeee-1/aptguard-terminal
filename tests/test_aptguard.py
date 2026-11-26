@@ -651,6 +651,22 @@ class TestEncoding(unittest.TestCase):
         self.assertEqual(parsed["ips"][0]["value"], "1.2.3.4")
         self.assertEqual(parsed["domains"][0]["value"], "evil.example.com")
 
+    def test_report_escapes_js_line_separators(self):
+        from aptguard.report import build_report
+        from aptguard.server import AppState
+        from aptguard.capture import CaptureEngine
+        cfg = Config(root=tempfile.mkdtemp())
+        t, d = FlowTable(), DnsTracker()
+        st = AppState(cfg, t, d, CaptureEngine(t, d))
+        st.all_findings = lambda: [{
+            "id": "x", "severity": "high", "title": "A\u2028B", "description": "",
+            "evidence": [], "attack": {}, "families": [], "commands": [],
+            "intel": {}, "recommendation": "", "time": NOW,
+        }]
+        html = build_report(st)
+        self.assertIn("\\u2028", html)
+        self.assertNotIn("A\u2028B", html)
+
     def test_windows_script_encodings(self):
         root = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
         for p in root.glob("*.bat"):
