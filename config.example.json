@@ -35,6 +35,9 @@
     "scan_rst_ratio": 0.6,
     "off_hours_start": 0,
     "off_hours_end": 5,
+    "icmp_tunnel_bytes": 1048576,
+    "exfil_updown_ratio": 5.0,
+    "exfil_updown_min_bytes": 20971520,
     "top_nodes": 300
   },
   "collect": {

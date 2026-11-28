@@ -625,6 +625,53 @@ class TestIntelAndCorrelation(unittest.TestCase):
         self.assertIn("score", chains[0])
 
 
+class TestExtendedRules(unittest.TestCase):
+    def _sys(self, proc_create=None, powershell=None, new_users=None, group_adds=None, services=None):
+        from aptguard.threat import analyze_system
+        return {
+            "supported": True,
+            "processes": [], "autostart": {},
+            "events": {
+                "proc_create": proc_create or [], "powershell": powershell or [],
+                "new_users": new_users or [], "group_adds": group_adds or [],
+                "service_installs": services or [],
+            },
+        }
+
+    def test_credential_dump_rule(self):
+        from aptguard.threat import analyze_system
+        cfg = new_config()
+        sysd = self._sys(proc_create=[{"time": NOW, "cmdline":
+            "rundll32.exe C:\\windows\\system32\\comsvcs.dll, MiniDump 624 C:\\temp\\lsass.dmp full",
+            "process": "rundll32.exe", "pid": 1234}])
+        fs = analyze_system(sysd, cfg.iocs(), cfg)
+        self.assertTrue(any("凭据转储" in f["title"] for f in fs))
+
+    def test_ransomware_rule(self):
+        from aptguard.threat import analyze_system
+        cfg = new_config()
+        sysd = self._sys(proc_create=[{"time": NOW, "cmdline":
+            "vssadmin.exe delete shadows /all /quiet", "process": "vssadmin.exe", "pid": 9}])
+        fs = analyze_system(sysd, cfg.iocs(), cfg)
+        self.assertTrue(any("勒索软件" in f["title"] for f in fs))
+
+    def test_webshell_rule(self):
+        from aptguard.threat import analyze_system
+        cfg = new_config()
+        sysd = self._sys(proc_create=[{"time": NOW, "parent": "w3wp.exe",
+            "process": "cmd.exe", "cmdline": "cmd.exe /c whoami", "pid": 77}])
+        fs = analyze_system(sysd, cfg.iocs(), cfg)
+        self.assertTrue(any("WebShell" in f["title"] for f in fs))
+
+    def test_defense_evasion_rule(self):
+        from aptguard.threat import analyze_system
+        cfg = new_config()
+        sysd = self._sys(powershell=[{"time": NOW, "text":
+            "netsh advfirewall set allprofiles state off"}])
+        fs = analyze_system(sysd, cfg.iocs(), cfg)
+        self.assertTrue(any("防御规避" in f["title"] for f in fs))
+
+
 class TestDegradeFallback(unittest.TestCase):
     def _exec_with_mock(self, action, params, fail_first_n=1):
         """让前N次命令失败(模拟删除被拒绝), 后续命令成功(模拟降级生效)。"""

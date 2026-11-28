@@ -331,6 +331,82 @@ def analyze(table, dns, config, iocs):
             actions=[_act("block_ip_out", "封禁分片外传目标 %s" % rip, ip=rip)],
             intel={"ips": [rip], "domains": [host] if host else []}))
 
+    # ------------------------------------------------ 扩展场景(基于现有会话数据)
+    # 1) ICMP隧道/大包异常: 正常ICMP很小, 大包或大量ICMP常用于隐蔽通道
+    icmp_agg = {}
+    for f in flows:
+        if f["proto"] not in ("ICMP", "ICMPv6"):
+            continue
+        rip = f.get("remote_ip") or f["dst_ip"]
+        if not rip or rip in host_ips:
+            continue
+        st = icmp_agg.setdefault(rip, {"bytes": 0, "packets": 0})
+        st["bytes"] += f["bytes"]
+        st["packets"] += f["packets"]
+    icmp_min = int(thr.get("icmp_tunnel_bytes", 1048576))
+    for rip, st in icmp_agg.items():
+        if st["bytes"] < icmp_min and st["packets"] < 200:
+            continue
+        findings.append(finding(
+            "medium", "疑似ICMP隧道(异常大包/高频ICMP)", "T1071",
+            description="到 %s 的ICMP流量 %s / %d包, 超过正常探测范围" % (
+                rip, human_bytes(st["bytes"]), st["packets"]),
+            evidence=["目标: %s" % rip,
+                      "ICMP字节: %s, 报文: %d (阈值 %s)" % (
+                          human_bytes(st["bytes"]), st["packets"], human_bytes(icmp_min))],
+            recommendation="确认是否为网络诊断/大ping; 若非, ICMP可能被用作数据通道, 排查相关进程。",
+            actions=[_act("block_ip_out", "封禁ICMP目标 %s" % rip, ip=rip)],
+            intel={"ips": [rip]}))
+
+    # 2) 常见后门端口外连: Metasploit/远控默认端口, 正常业务极少使用
+    BACKDOOR_PORTS = {4444: "Metasploit", 5555: "ADB/远控", 6666: "常见远控",
+                      6667: "IRC僵尸网", 8888: "常见远控", 9999: "常见远控",
+                      12345: "NetBus", 31337: "Back Orifice", 10000: "常见远控"}
+    for f in flows:
+        rip = f.get("remote_ip") or f["dst_ip"]
+        rport = f.get("remote_port") or f["dst_port"]
+        if f["src_ip"] not in host_ips or not rip or rip in host_ips:
+            continue
+        if rport in BACKDOOR_PORTS:
+            host = dns.reverse(rip)
+            if domain_suffix_match(host, whitelist):
+                continue
+            findings.append(finding(
+                "high", "连接常见后门端口(%s)" % BACKDOOR_PORTS[rport], "T1571",
+                description="本机主动连接 %s:%d, 该端口常用于远控/反弹Shell" % (rip, rport),
+                evidence=["目标: %s:%d (%s)" % (rip, rport, BACKDOOR_PORTS[rport]),
+                          "进程: %s" % (f["process"] or "未知")],
+                recommendation="立即核实该连接, 封禁目标并排查发起进程。",
+                actions=[_act("block_ip_out", "封禁后门目标 %s" % rip, ip=rip)],
+                intel={"ips": [rip]}))
+            _tag(f, "IOC")
+
+    # 3) 上行远大于下行: 非白名单目标, 出站/入站比例异常(上传型外传)
+    exfil_ratio = float(thr.get("exfil_updown_ratio", 5.0))
+    exfil_up_min = int(thr.get("exfil_updown_min_bytes", 20971520))
+    for f in flows:
+        if f["src_ip"] not in host_ips or f["dst_ip"] in host_ips:
+            continue
+        out_b = f.get("bytes_out", 0)
+        in_b = f["bytes"] - out_b
+        if out_b < exfil_up_min or in_b <= 0:
+            continue
+        if out_b / max(1, in_b) < exfil_ratio:
+            continue
+        rip = f.get("remote_ip") or f["dst_ip"]
+        host = dns.reverse(rip)
+        if domain_suffix_match(host, whitelist):
+            continue
+        findings.append(finding(
+            "medium", "单会话上行远大于下行(上传型外传)", "T1041",
+            description="到 %s 的会话出站 %s / 入站 %s (比例%.1f:1), 符合数据上传特征" % (
+                rip, human_bytes(out_b), human_bytes(in_b), out_b / max(1, in_b)),
+            evidence=["目标: %s (%s), 比例 %.1f:1" % (rip, host or "", out_b / max(1, in_b)),
+                      "进程: %s" % (f["process"] or "未知")],
+            recommendation="确认是否为正常上传(网盘/备份); 若非, 排查上传内容。",
+            actions=[_act("block_ip_out", "封禁上传目标 %s" % rip, ip=rip)],
+            intel={"ips": [rip]}))
+
     # ------------------------------------------------ DNS 异常(隧道/DGA)
     findings.extend(dns_findings(dns, config, whitelist))
 

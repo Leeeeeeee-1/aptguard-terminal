@@ -54,6 +54,9 @@ DEFAULT_CONFIG = {
         "scan_rst_ratio": 0.6,          # SYN扫描: RST占总包比例
         "off_hours_start": 0,           # 非工作时间起点(小时, 含)
         "off_hours_end": 5,             # 非工作时间终点(小时, 不含)
+        "icmp_tunnel_bytes": 1048576,  # ICMP隧道: 到单目标ICMP字节阈值
+        "exfil_updown_ratio": 5.0,     # 上行远大于下行: 出站/入站比例
+        "exfil_updown_min_bytes": 20971520,  # 上行外传: 最小出站字节
         "top_nodes": 300,           # 拓扑图最多展示节点数
     },
     "collect": {

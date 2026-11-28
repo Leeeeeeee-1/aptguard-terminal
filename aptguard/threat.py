@@ -451,6 +451,126 @@ def analyze_system(system, iocs, config):
                             intel={"hashes": [h]}))
                 break
 
+    # ------------------------------------------------ 扩展场景(基于现有取证数据)
+    import re as _re
+
+    def _findings_from_cmdlines(label, attack_id, severity, desc, rec, patterns, action=None):
+        """从进程命令行/PS脚本块中匹配高信号行为, 相同进程去重。"""
+        hits = {}
+        for src, key in (("proc_create", "cmdline"), ("powershell", "text")):
+            for e in (events.get(src) or []):
+                text = str(e.get(key) or "")
+                for pat in patterns:
+                    if _re.search(pat, text, _re.I):
+                        k = (src, e.get("time", ""), text[:80])
+                        if k not in hits:
+                            hits[k] = (text, e)
+                        break
+        for text, e in list(hits.values())[:5]:
+            add(finding(severity, label, attack_id,
+                        description=desc,
+                        evidence=["时间: %s" % e.get("time", ""),
+                                  "命令: %s" % text[:300]],
+                        recommendation=rec,
+                        actions=([x for x in [action(e) if action else None] if x] if action else []),
+                        intel={"process": [e.get("process") or e.get("user") or ""]}))
+
+    # 1) 凭据转储: LSASS内存读取/导出
+    _findings_from_cmdlines(
+        "疑似凭据转储(LSASS内存读取)", "T1003.001", "high",
+        "命令行包含LSASS内存导出特征, 是凭据窃取的典型步骤",
+        "立即终止相关进程, 排查是否已有凭据外泄, 重置相关账户口令。",
+        ["lsass", "comsvcs.*MiniDump", "procdump.*-ma",
+         "rundll32.*comsvcs", "outminidump", "sekurlsa"],
+        lambda e: _act("kill_pid", "结束可疑进程", pid=e.get("pid")) if e.get("pid") else None)
+
+    # 2) 进程注入: 远程线程/内存写入API
+    _findings_from_cmdlines(
+        "进程注入特征(远程线程/内存写入)", "T1055", "high",
+        "命令行包含远程内存写入/线程创建特征, 常用于无文件攻击与规避检测",
+        "终止相关进程, 做内存取证; 排查父进程与投递来源。",
+        ["VirtualAllocEx", "WriteProcessMemory", "CreateRemoteThread",
+         "QueueUserAPC", "NtWriteVirtualMemory", "processhacker.*-pinject"],
+        lambda e: _act("kill_pid", "结束可疑进程", pid=e.get("pid")) if e.get("pid") else None)
+
+    # 3) 防御规避: 关防火墙/清日志/禁安全服务
+    _findings_from_cmdlines(
+        "防御规避(关闭防护/清除日志)", "T1562.001", "high",
+        "命令行包含关闭防火墙/清除事件日志/禁用安全服务特征",
+        "立即恢复防护与日志策略, 排查操作者权限来源。",
+        ["netsh.*advfirewall.*set.*state.*off", "wevtutil.*cl[ ]", "auditpol.*/set",
+         "sc.*config.*(defender|security|kaspersky|360).*disabled",
+         "net.*stop.*(defender|security|kaspersky|360)"],
+        None)
+
+    # 4) 内网发现: 域/主机/账户枚举
+    _findings_from_cmdlines(
+        "内网与域环境发现", "T1087", "medium",
+        "命令行包含域控/域管理员组/网络主机枚举特征, 常见于横向移动前侦察",
+        "确认是否为授权运维; 若非, 排查该账户近期登录与横向行为。",
+        ["net.*view.*/all", "net.*group.*domain admins", "nltest.*/dclist",
+         "dsquery", "net.*user.*/domain", "Get-ADComputer", "Get-ADUser"],
+        None)
+
+    # 5) 勒索特征: 删除卷影/恢复环境
+    _findings_from_cmdlines(
+        "勒索软件特征(删除卷影副本)", "T1490", "critical",
+        "命令行包含删除卷影副本/恢复环境特征, 是勒索加密前的典型动作",
+        "立即断网隔离主机! 停止加密进程, 保全剩余卷影与内存, 启动应急响应。",
+        ["vssadmin.*delete.*shadows", "bcdedit.*deletevalue",
+         "wbadmin.*delete.*catalog", "cipher.*/w",
+         "vssadmin.*resize.*shadowstorage"],
+        lambda e: _act("kill_pid", "结束可疑进程", pid=e.get("pid")) if e.get("pid") else None)
+
+    # 6) WebShell执行: Web服务进程派生cmd/powershell
+    web_parents = ("w3wp.exe", "httpd.exe", "apache.exe", "nginx.exe", "php-cgi.exe")
+    for e in (events.get("proc_create") or []):
+        parent = str(e.get("parent") or "").lower()
+        proc = str(e.get("process") or "").lower()
+        if any(w in parent for w in web_parents) and any(
+                x in proc for x in ("cmd.exe", "powershell.exe", "certutil.exe", "wscript.exe")):
+            add(finding("critical", "疑似WebShell执行(Web进程派生命令)", "T1505.003",
+                        description="Web服务进程 %s 派生了 %s, 符合WebShell执行特征" % (
+                            e.get("parent"), e.get("process")),
+                        evidence=["时间: %s" % e.get("time", ""),
+                                  "命令行: %s" % str(e.get("cmdline") or "")[:300]],
+                        recommendation="立即隔离主机, 定位Web目录中的脚本木马, 排查上传入口与账号。",
+                        actions=[_act("kill_pid", "结束Web派生进程", pid=e.get("pid"))] if e.get("pid") else [],
+                        intel={"process": [e.get("process")]}))
+
+    # 7) 时间关联: 账户创建后短时间内被加入管理员组
+    new_users = events.get("new_users") or []
+    group_adds = events.get("group_adds") or []
+    for nu in new_users:
+        uname = str(nu.get("user") or "").lower()
+        for ga in group_adds:
+            member = str(ga.get("member") or "").lower()
+            grp = str(ga.get("group") or "").lower()
+            if uname and uname == member and ("admin" in grp or "管理员" in grp):
+                add(finding("high", "新建账户被立即加入管理员组", "T1098",
+                            description="账户 %s 创建后被加入 %s, 符合权限提升持久化特征" % (
+                                nu.get("user"), ga.get("group")),
+                            evidence=["创建时间: %s" % nu.get("time", ""),
+                                      "加组时间: %s" % ga.get("time", ""),
+                                      "创建者: %s" % nu.get("by", "")],
+                            recommendation="核实是否为授权操作; 若非, 禁用该账户并排查创建者。",
+                            actions=[_act("del_user", "禁用可疑账户", name=nu.get("user"))] if nu.get("user") else [],
+                            intel={"process": [nu.get("by")]}))
+                break
+
+    # 8) 可疑服务路径: 7045服务安装指向用户可写目录
+    for svc in (events.get("service_installs") or []):
+        sp = str(svc.get("path") or "")
+        if re.search(r"(temp|appdata|programdata|public|users\\public)", sp, re.I):
+            add(finding("high", "服务安装指向用户可写目录", "T1543.003",
+                        description="服务 %s 的可执行路径位于用户可写目录: %s" % (
+                            svc.get("name"), sp[:160]),
+                        evidence=["时间: %s" % svc.get("time", ""),
+                                  "服务: %s, 账户: %s" % (svc.get("name"), svc.get("account"))],
+                        recommendation="禁用并删除该服务, 隔离对应文件, 排查安装来源。",
+                        actions=[_act("service_delete", "删除可疑服务", name=svc.get("name"))] if svc.get("name") else [],
+                        intel={"process": [svc.get("name")]}))
+
     # 内置情报内联富化(纯内存查表, 与网络侧同一套; 研判期一次遍历)
     if config.get("intel.builtin_enrich", True):
         from .ir_intel import enrich_finding
