@@ -790,6 +790,26 @@ class TestEncoding(unittest.TestCase):
         self.assertEqual(parsed["ips"][0]["value"], "1.2.3.4")
         self.assertEqual(parsed["domains"][0]["value"], "evil.example.com")
 
+    def test_report_shows_enrichment_trace(self):
+        from aptguard.report import build_report
+        from aptguard.server import AppState
+        from aptguard.capture import CaptureEngine
+        cfg = Config(root=tempfile.mkdtemp())
+        t, d = FlowTable(), DnsTracker()
+        st = AppState(cfg, t, d, CaptureEngine(t, d))
+        st.all_findings = lambda: [{
+            "id": "x", "severity": "high", "title": "恶意域名通信", "description": "",
+            "evidence": ["目标: 1.2.3.4"], "attack": {}, "families": [], "commands": [],
+            "intel": {"enrichment": [{"indicator": "evil.com", "source": "builtin",
+                                       "family": "cobaltstrike", "confidence": 90,
+                                       "tags": ["c2"]}]},
+            "recommendation": "封禁", "time": NOW,
+        }]
+        html = build_report(st)
+        self.assertIn("溯源依据", html)
+        self.assertIn("evil.com", html)
+        self.assertIn("cobaltstrike", html)
+
     def test_report_escapes_js_line_separators(self):
         from aptguard.report import build_report
         from aptguard.server import AppState

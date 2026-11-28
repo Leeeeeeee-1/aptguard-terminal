@@ -179,8 +179,13 @@ fb.innerHTML = DATA.findings.map(function(f){
     });
   });
   if(intel) intel = '<div style="margin-top:6px">'+intel+'</div>';
+  var trace = '';
+  var enr = it.enrichment||[];
+  if(enr.length) trace = '<div style="margin-top:6px;color:#9fb4cf;font-size:12px">◈ 溯源依据: '
+    + enr.slice(0,4).map(function(x){return esc(x.indicator||'')+' ['+esc(x.source||'builtin')
+      +(x.family?' · '+esc(x.family):'')+(x.confidence?' · 置信'+esc(x.confidence):'')+']';}).join('; ')+'</div>';
   var att = f.attack||{};
-  return '<tr><td>'+sevTag(f.severity)+'</td><td>'+esc(att.id||'')+'<br><span class="muted">'+esc(att.name||'')+'</span></td><td><b>'+esc(f.title)+'</b>'+fam+'<br><span class="evid">'+esc(f.description)+'</span></td><td><div class="evid">'+ev+'</div>'+intel+'<div style="margin-top:6px;color:#7ee787;font-size:12px">建议: '+esc(f.recommendation)+'</div></td></tr>';
+  return '<tr><td>'+sevTag(f.severity)+'</td><td>'+esc(att.id||'')+'<br><span class="muted">'+esc(att.name||'')+'</span></td><td><b>'+esc(f.title)+'</b>'+fam+'<br><span class="evid">'+esc(f.description)+'</span></td><td><div class="evid">'+ev+'</div>'+intel+trace+'<div style="margin-top:6px;color:#7ee787;font-size:12px">建议: '+esc(f.recommendation)+'</div></td></tr>';
 }).join('') || '<tr><td colspan=4 class="muted">未发现告警</td></tr>';
 
 // ATT&CK

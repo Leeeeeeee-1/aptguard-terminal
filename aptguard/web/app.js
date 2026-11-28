@@ -594,6 +594,12 @@ function paintFindings() {
     '<span class="src">' + (f.source === "system" ? "系统取证" : "流量分析") + " · " + fmtTs(f.time) + "</span></div>" +
     (f.description ? '<div class="desc">' + esc(f.description) + "</div>" : "") +
     (f.evidence && f.evidence.length ? "<ul>" + f.evidence.slice(0, 8).map(e => "<li>" + esc(e) + "</li>").join("") + "</ul>" : "") +
+    ((f.intel && f.intel.enrichment && f.intel.enrichment.length) ?
+      '<div class="rec" style="color:#9fb4cf">◈ 溯源依据: ' +
+      f.intel.enrichment.slice(0, 4).map(x =>
+        esc(x.indicator || "") + " [" + esc(x.source || "builtin") +
+        (x.family ? " · " + esc(x.family) : "") +
+        (x.confidence ? " · 置信" + esc(x.confidence) : "") + "]").join("; ") + "</div>" : "") +
     (f.recommendation ? '<div class="rec">▶ 处置建议: ' + esc(f.recommendation) + "</div>" : "") +
     (f.actions && f.actions.length ?
       '<div style="margin:7px 0 3px"><span class="muted">一键处置: </span>' +
