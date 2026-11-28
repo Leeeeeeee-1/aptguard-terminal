@@ -244,11 +244,19 @@ def act_service_delete(name):
     return {"ok": rc == 0, "output": _cmd_out(rc, out)}
 
 
+IFEO_BASE = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options"
+
+
 def act_del_ifeo(key):
-    key = r"HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options" + "\\" + str(key)
-    if not RE_KEY.match(key):
-        return _fail("键不合法")
-    rc, out = run_cmd(["reg", "delete", key, "/v", "Debugger", "/f"], timeout=25)
+    # 安全: key 必须只是进程名(如 taskmgr.exe), 绝不能含路径分隔符/..,
+    # 否则可跳出 IFEO 目录删除任意注册表键(如 Run 自启动项)——处置变破坏。
+    name = str(key or "").strip()
+    if not re.match(r"^[\w\-\. ]{1,160}$", name) or ".." in name:
+        return _fail("IFEO目标进程名不合法(已拦截路径穿越)")
+    full = IFEO_BASE + "\\" + name
+    if not RE_KEY.match(full) or ".." in full:
+        return _fail("IFEO键不合法(已拦截)")
+    rc, out = run_cmd(["reg", "delete", full, "/v", "Debugger", "/f"], timeout=25)
     return {"ok": rc == 0, "output": _cmd_out(rc, out)}
 
 
@@ -316,7 +324,8 @@ def act_del_host_line(line):
             except UnicodeDecodeError:
                 enc = "gbk"
         lines = raw.decode(enc, "replace").splitlines(keepends=True)
-        bak = hosts + ".bak." + time.strftime("%Y%m%d%H%M%S")
+        bak = "%s.bak.%s_%s" % (hosts, time.strftime("%Y%m%d%H%M%S"),
+                                str(os.getpid())[-4:])
         shutil.copy2(hosts, bak)
         kept = [l for l in lines if l.strip() != line]
         with open(hosts, "wb") as fh:
@@ -326,12 +335,47 @@ def act_del_host_line(line):
         return _fail("hosts清理失败: %s" % e)
 
 
+def _builtin_user_sids():
+    """内置账户 SID 后缀: 500=Administrator, 501=Guest, 502=krbtgt,
+    503=DefaultAccount, 504=WDAGUtilityAccount。按 SID 识别可跨语言/改名。"""
+    return {"500", "501", "502", "503", "504"}
+
+
+def _user_sid(name):
+    """查账户 SID。查不到返回 ''。"""
+    rc, out = run_cmd(["wmic", "useraccount", "where", "Name='%s'" % str(name).replace("'", ""),
+                       "get", "SID", "/value"], timeout=15)
+    if rc == 0:
+        m = re.search(r"SID=(S-1-[\d-]+)", out)
+        if m:
+            return m.group(1)
+    rc, out = run_cmd(["powershell", "-NoProfile", "-Command",
+                       "(Get-LocalUser -Name '%s' -ErrorAction SilentlyContinue).SID.Value" %
+                       str(name).replace("'", "")], timeout=15)
+    m = re.search(r"(S-1-[\d-]+)", out)
+    return m.group(1) if rc == 0 and m else ""
+
+
 def act_del_user(name):
     n = str(name).replace("'", "").strip()
     if not re.match(r"^[\w\-\.\$\s]{1,60}$", n):
         return _fail("账户名不合法")
     if n.lower() in ("administrator", "defaultaccount", "wdagutilityaccount"):
         return _fail("拒绝删除内置系统账户: %s" % n)
+    # 按SID拒绝内置账户(跨语言/改名), 并拒绝删除当前账户; 查不到SID则fail-closed
+    sid = _user_sid(n)
+    if sid:
+        if sid.rsplit("-", 1)[-1] in _builtin_user_sids():
+            return _fail("拒绝删除内置系统账户(SID %s): %s" % (sid, n))
+        try:
+            import getpass
+            cur_sid = _user_sid(getpass.getuser())
+            if cur_sid and cur_sid == sid:
+                return _fail("拒绝删除当前登录账户: %s" % n)
+        except Exception:
+            pass
+    else:
+        return _fail("无法确认账户SID, 为保护系统已拒绝删除: %s" % n)
     run_cmd(["net", "user", n, "/active:no"], timeout=20)
     rc, out = run_cmd(["net", "user", n, "/delete"], timeout=20)
     return {"ok": rc == 0, "output": _cmd_out(rc, out)}

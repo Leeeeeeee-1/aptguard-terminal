@@ -625,6 +625,30 @@ class TestIntelAndCorrelation(unittest.TestCase):
         self.assertIn("score", chains[0])
 
 
+class TestResponseSafety(unittest.TestCase):
+    def test_ifeo_path_traversal_blocked(self):
+        # 恶意key不能跳出IFEO目录删除任意注册表键
+        evil = r"..\..\Software\Microsoft\Windows NT\CurrentVersion\Run"
+        r = ex.act_del_ifeo(evil)
+        # 非Windows下也不会走到reg命令; 应在参数校验阶段拒绝
+        self.assertFalse(r["ok"])
+        self.assertIn("已拦截", r["output"])
+
+    def test_builtin_user_blocked_by_sid(self):
+        # 改名/中文名的内置Administrator仍能按SID拒绝; 新名字不在黑名单也能挡
+        sid = ex._user_sid("Administrateur")  # 法语内置管理员名, 大概率查不到
+        if not sid:
+            # 查不到SID时 act_del_user 应 fail-closed
+            r = ex.act_del_user("some_user_xyz")
+            self.assertFalse(r["ok"])
+        if sid:
+            self.assertIn(sid.rsplit("-", 1)[-1], ex._builtin_user_sids())
+
+    def test_builtin_sid_suffixes(self):
+        self.assertEqual(ex._builtin_user_sids(),
+                         {"500", "501", "502", "503", "504"})
+
+
 class TestFinalReview(unittest.TestCase):
     def test_load_json_bom_and_gbk(self):
         import json
