@@ -66,6 +66,7 @@ class DnsTracker(object):
             if not qname or len(qname) > 253:
                 return
             rcode = int(dns.rcode or 0)
+            is_response = int(getattr(dns, "qr", 0) or 0) == 1
             with self.lock:
                 rec = self.domains.get(qname)
                 if rec is None:
@@ -78,26 +79,28 @@ class DnsTracker(object):
                            "ts": deque(maxlen=self.TS_KEEP),   # 查询时序样本(供DNS心跳规律度判定)
                            "max_txt_len": 0}         # 最大TXT响应长度(隧道载荷特征)
                     self.domains[qname] = rec
-                rec["count"] += 1
-                rec["last"] = max(rec["last"], ts)
-                rec["first"] = min(rec["first"], ts)
-                buf = rec["ts"]
-                if len(buf) < self.TS_KEEP:
-                    if self._ts_count < self.MAX_TS_SAMPLES:
+                # 只有查询计入时序/次数; 响应只提取应答, 否则同一请求算两次,
+                # 0.02s的应答间隔混入心跳样本会把周期拉低导致误判。
+                if not is_response:
+                    rec["count"] += 1
+                    rec["last"] = max(rec["last"], ts)
+                    rec["first"] = min(rec["first"], ts)
+                    buf = rec["ts"]
+                    if len(buf) < self.TS_KEEP:
+                        if self._ts_count < self.MAX_TS_SAMPLES:
+                            buf.append(ts)
+                            self._ts_count += 1
+                    else:
                         buf.append(ts)
-                        self._ts_count += 1
-                else:
-                    buf.append(ts)
-                if rcode == 3:
-                    rec["nxdomain"] += 1
-                rec["types"][QTYPE_NAMES.get(qtype, str(qtype))] += 1
-                # 标签特征
-                for label in qname.split("."):
-                    if len(label) > rec["max_label_len"]:
-                        rec["max_label_len"] = len(label)
-                e = entropy(qname.split(".")[0])
-                if e > rec["max_entropy"]:
-                    rec["max_entropy"] = e
+                    if rcode == 3:
+                        rec["nxdomain"] += 1
+                    rec["types"][QTYPE_NAMES.get(qtype, str(qtype))] += 1
+                    for label in qname.split("."):
+                        if len(label) > rec["max_label_len"]:
+                            rec["max_label_len"] = len(label)
+                    e = entropy(qname.split(".")[0])
+                    if e > rec["max_entropy"]:
+                        rec["max_entropy"] = e
                 # 应答记录
                 rr = dns.an
                 seen_rr = 0

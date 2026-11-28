@@ -1,4 +1,5 @@
 @echo off
+setlocal
 chcp 936 >nul
 title APTGuard Ó¦¼±Ò»¼ü
 cd /d "%~dp0"

@@ -1,3 +1,4 @@
 Flask>=2.0,<4
+Werkzeug>=2.0,<4
 scapy>=2.5,<2.7
-psutil>=5.8
+psutil>=5.8,<7

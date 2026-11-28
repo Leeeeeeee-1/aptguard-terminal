@@ -27,3 +27,16 @@ wheels/
 Thumbs.db
 desktop.ini
 *.swp
+
+# 构建产物 / 客户流量(禁止入库)
+dist/
+build/
+.packaged/
+*.pcap
+*.pcapng
+*.exe
+*.zip
+**/data/*
+!**/data/.gitkeep
+**/captures/*
+!**/captures/.gitkeep

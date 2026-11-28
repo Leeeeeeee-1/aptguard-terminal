@@ -204,6 +204,7 @@ def main():
     parser.add_argument("--no-capture", action="store_true", help="不启动抓包(仅取证/离线)")
     parser.add_argument("--pcap", metavar="FILE", help="离线分析指定 pcap 文件")
     parser.add_argument("--cleanup", action="store_true", help="清理工具运行痕迹(抓包/取证/缓存)")
+    parser.add_argument("--full-wipe", action="store_true", help="清理后延迟删除工具目录(不可恢复)")
     parser.add_argument("--demo", action="store_true", help="演示模式(合成APT流量+模拟取证)")
     parser.add_argument("--collect-only", action="store_true", help="只执行系统取证并导出JSON后退出")
     parser.add_argument("--import-intel", metavar="FILE", help="导入离线情报feed(自动识别格式)后退出")
@@ -227,7 +228,7 @@ def main():
         parser.error("--duration 必须在 10~3600 秒之间")
 
     if args.cleanup:
-        do_cleanup(full_wipe=False)
+        do_cleanup(full_wipe=args.full_wipe)
         return
 
     config = Config()

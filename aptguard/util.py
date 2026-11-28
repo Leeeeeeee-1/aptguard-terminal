@@ -8,7 +8,9 @@ import math
 import os
 import platform
 import re
+import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -260,10 +262,29 @@ def short_hash(text, n=10):
 
 # ---------------------------------------------------------------- JSON
 def load_json(path, default=None):
+    """读取JSON: 兼容UTF-8 BOM与Win7记事本ANSI(GBK), 不再静默吞掉配置。
+    解析成功后若原文件非UTF-8, 备份为 .bak 并回写UTF-8。"""
     try:
-        with open(path, "r", encoding="utf-8") as fh:
+        with open(path, "r", encoding="utf-8-sig") as fh:
             return json.load(fh)
-    except Exception:
+    except FileNotFoundError:
+        return default
+    except UnicodeDecodeError:
+        try:
+            with open(path, "r", encoding="gbk") as fh:
+                data = json.load(fh)
+            try:
+                shutil.copy2(path, str(path) + ".bak")
+                atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=2))
+            except Exception:
+                pass
+            print("[!] %s 为ANSI/GBK编码, 已读取并备份后回写UTF-8" % path, file=sys.stderr)
+            return data
+        except Exception as e:
+            print("[!] %s 解析失败: %s (使用默认值)" % (path, e), file=sys.stderr)
+            return default
+    except Exception as e:
+        print("[!] %s 解析失败: %s (使用默认值)" % (path, e), file=sys.stderr)
         return default
 
 

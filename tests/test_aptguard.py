@@ -625,6 +625,68 @@ class TestIntelAndCorrelation(unittest.TestCase):
         self.assertIn("score", chains[0])
 
 
+class TestFinalReview(unittest.TestCase):
+    def test_load_json_bom_and_gbk(self):
+        import json
+        from aptguard.util import load_json
+        d = Path(tempfile.mkdtemp())
+        p1 = d / "bom.json"
+        p1.write_bytes(json.dumps({"a": 1}, ensure_ascii=False).encode("utf-8-sig"))
+        self.assertEqual(load_json(str(p1), {}), {"a": 1})
+        p2 = d / "gbk.json"
+        p2.write_bytes(json.dumps({"note": "测试"}, ensure_ascii=False).encode("gbk"))
+        self.assertEqual(load_json(str(p2), {}), {"note": "测试"})
+        self.assertTrue((d / "gbk.json.bak").exists())
+        self.assertFalse(p2.read_bytes().startswith(bytes.fromhex("efbbbf")))
+
+    def test_dns_response_not_counted_as_query(self):
+        from scapy.all import IP, UDP, DNS, DNSQR, DNSRR
+        d = DnsTracker()
+        ip = IP(src=HOST, dst="8.8.8.8") / UDP(sport=53000, dport=53)
+        q = ip / DNS(id=1, rd=1, qr=0, qd=DNSQR(qname="test.example.org", qtype=1))
+        d.handle(q, NOW)
+        r = ip / DNS(id=1, qr=1, qd=DNSQR(qname="test.example.org", qtype=1),
+                     an=DNSRR(rrname="test.example.org", type=1, rdata="1.2.3.4"))
+        d.handle(r, NOW + 0.02)
+        rec = d.domains["test.example.org"]
+        self.assertEqual(rec["count"], 1)
+        self.assertEqual(len(rec["ts"]), 1)
+        self.assertIn("1.2.3.4", rec["ips"])
+
+    def test_frozen_reads_bundled_config_template(self):
+        import sys
+        from aptguard import config as cfgmod
+        root = Path(tempfile.mkdtemp())
+        bundle = Path(tempfile.mkdtemp())
+        (bundle / "config.json").write_text('{"web": {"port": 9999}}', encoding="utf-8")
+        (bundle / "iocs.json").write_text('{"ips": ["9.9.9.9"]}', encoding="utf-8")
+        had = getattr(sys, "frozen", False)
+        old_bundle = cfgmod.BUNDLE_DIR
+        try:
+            sys.frozen = True
+            cfgmod.BUNDLE_DIR = bundle
+            c = Config(root=root)
+            self.assertEqual(c.get("web.port"), 9999)
+            self.assertIn("9.9.9.9", c.iocs()["ips"])
+        finally:
+            cfgmod.BUNDLE_DIR = old_bundle
+            if had:
+                sys.frozen = True
+            else:
+                delattr(sys, "frozen")
+
+    def test_installer_and_gitignore_protections(self):
+        root = Path(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        iss = (root / "installer.iss").read_bytes().decode("utf-8-sig")
+        self.assertIn("onlyifdoesntexist uninsneveruninstall", iss)
+        self.assertIn("chinese.WelcomeLabel2", iss)
+        self.assertNotIn("ChineseSimplified.WelcomeLabel2", iss)
+        self.assertNotIn('filesandordirs; Name: "{app}\\data"', iss)
+        gi = (root / ".gitignore").read_text(encoding="utf-8")
+        for pat in ("dist/", "build/", "*.pcap", "**/data/*", "**/captures/*"):
+            self.assertIn(pat, gi)
+
+
 class TestEncoding(unittest.TestCase):
     def test_decode_smart_bom_and_gbk(self):
         text = "中文测试 ABC"

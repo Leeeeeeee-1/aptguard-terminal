@@ -241,7 +241,7 @@ aptguard/
 python -m unittest discover -s tests -v
 ```
 
-65 例回归测试，覆盖：处置参数校验与脚本注入防护、检测模型与误报/漏报修复、规则去重、家族评分与抗污染、IOC 元信息/过期/数量上限/索引、feed 解析与 demo 隔离、情报隐私与 POST+CSRF、内置/本地情报富化、攻击链、并行采集与快扫、流量/DNS 样本预算、应急报告导出、安全响应头、非回环访问 token、原子写与审计限长、Windows 文本/脚本编码（GBK/UTF-8/UTF-16 BOM、CRLF）与报告 JS 转义。不依赖 Windows/Npcap，在任意平台可跑。
+69 例回归测试，覆盖：处置参数校验与脚本注入防护、检测模型与误报/漏报修复、规则去重、家族评分与抗污染、IOC 元信息/过期/数量上限/索引、feed 解析与 demo 隔离、情报隐私与 POST+CSRF、内置/本地情报富化、攻击链、并行采集与快扫、流量/DNS 样本预算、应急报告导出、安全响应头、非回环访问 token、原子写与审计限长、Windows 文本/脚本编码（GBK/UTF-8/UTF-16 BOM、CRLF）、报告 JS 转义、配置 BOM/GBK 容错、DNS 查询/响应分离、冻结包内模板回退与安装包/忽略规则保护。不依赖 Windows/Npcap，在任意平台可跑。
 
 ## 七、常见问题
 
@@ -277,7 +277,8 @@ build.bat
 - 产物：`dist\APTGuard.exe` + `dist\APTGuard-green-win.zip`。
 - 冻结后路径已适配：配置/IOC/抓包/审计落在 **exe 同目录**（可写），前端资源在包内只读区——见 `aptguard/config.py` 的 `sys.frozen` 分支。
 - 前置条件：**实时抓包需目标机装 Npcap**；离线 pcap 分析与系统取证不需要。
-- 如需 `setup.exe` 安装包：安装 Inno Setup 后编译 `installer.iss`（输出到 `dist/APTGuard-setup-1.2.0.exe`）；普通应急取证推荐绿色版 zip，用完即删、不留安装痕迹。
+- 如需 `setup.exe` 安装包：安装 **Inno Setup 6.5+**（需随附 `ChineseSimplified.isl`）后编译 `installer.iss`（输出到 `dist/APTGuard-setup-1.2.0.exe`）；普通应急取证推荐绿色版 zip，用完即删、不留安装痕迹。
+- 安装包升级时 `config.json` / `iocs.json` 使用 `onlyifdoesntexist`，**不会覆盖用户已有配置与 IOC**；卸载只清临时文件，**保留 `data/` 与 `captures/` 中的审计与取证证据**。
 - Win7 请用 Python 3.8.10 + PyInstaller 5.x；Python 3.11+ 构建机自动使用 PyInstaller 6.x（脚本按版本选择）。
 
 ## 十、安全默认值
@@ -288,3 +289,6 @@ build.bat
 - 隔离目录/文件在 Windows 上移除继承权限，仅 Administrators/SYSTEM 可访问，防止“.quar”恶意 PE 仍被执行。
 - `config.json` / `iocs.json` / `data/` / `captures/` 均不入库；分发包使用净化模板。
 - 编码规范：Python/JSON/Web 为 UTF-8；BAT 为 GBK+CRLF；Inno Setup 为 UTF-8 BOM+CRLF。Windows 命令输出与 hosts 支持 UTF-8/UTF-16 BOM 和 GBK 智能解码。
+- 配置文件若被 Win7 记事本保存为 ANSI/GBK 或带 BOM，`load_json` 会自动识别、备份为 `.bak` 并回写 UTF-8；解析失败会打 stderr 告警，不再静默清空 IOC。
+- 冻结的单文件 exe 若未带外部 `config.json` / `iocs.json`，会回退读取包内净化模板；现场修改配置仍写 exe 同目录。
+- `python main.py --cleanup --full-wipe` 在清理后延迟删除工具目录（不可恢复，需确认）。

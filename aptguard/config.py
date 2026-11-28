@@ -100,10 +100,25 @@ class Config(object):
         self.config_path = root / "config.json"
         self.iocs_path = root / "iocs.json"
         self._lock = threading.RLock()
+        try:
+            CAPTURES_DIR.mkdir(parents=True, exist_ok=True)
+            DATA_DIR.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            pass
         self.data = json.loads(json.dumps(DEFAULT_CONFIG))  # deep copy
-        disk = load_json(str(self.config_path), {}) or {}
+        read_config = self.config_path
+        if getattr(sys, "frozen", False) and not read_config.exists():
+            alt = BUNDLE_DIR / "config.json"
+            if alt.exists():
+                read_config = alt
+        disk = load_json(str(read_config), {}) or {}
         _merge(self.data, disk)
         self.demo_iocs = {}  # 演示模式注入的IOC(不落盘)
+        self.iocs_read_path = self.iocs_path
+        if getattr(sys, "frozen", False) and not self.iocs_read_path.exists():
+            alt = BUNDLE_DIR / "iocs.json"
+            if alt.exists():
+                self.iocs_read_path = alt
         self._iocs_disk_cache = (None, None)  # (mtime, parsed) 避免每次分析都读盘
         self._iocs_full_cache = (None, None)  # (mtime, normalized) IOC归一化缓存
         self._ioc_meta_cache = (None, None)   # ((mtime,demo_sig), value->meta)
@@ -183,7 +198,7 @@ class Config(object):
         stamp = self.iocs_stamp()
         if self._iocs_disk_cache[0] != stamp:
             self._iocs_disk_cache = (
-                stamp, load_json(str(self.iocs_path), None) or dict(DEFAULT_IOCS))
+                stamp, load_json(str(self.iocs_read_path), None) or dict(DEFAULT_IOCS))
         return self._iocs_disk_cache[1]
 
     def _disk_full(self):

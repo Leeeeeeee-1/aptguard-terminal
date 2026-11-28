@@ -5,7 +5,7 @@ import re
 
 from ..util import IS_WINDOWS, run_cmd
 
-VALUE_RE = re.compile(r"^(.*?)\s{2,}(REG_[A-Za-z]+)\s{1,}(.*)$")
+VALUE_RE = re.compile(r"^(.*?)\s{2,}(REG_[A-Za-z0-9_]+)\s{1,}(.*)$")
 
 RUN_PATHS = [
     ("HKCU", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run"),

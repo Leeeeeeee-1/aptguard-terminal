@@ -29,8 +29,8 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Files]
 Source: "dist\APTGuard.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "dist\release\config.json"; DestDir: "{app}"; Flags: ignoreversion
-Source: "dist\release\iocs.json"; DestDir: "{app}"; Flags: ignoreversion
+Source: "dist\release\config.json"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+Source: "dist\release\iocs.json"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "dist\release\APTGuard-Incident.bat"; DestDir: "{app}"; Flags: ignoreversion
 Source: "dist\release\诊断启动.bat"; DestDir: "{app}"; Flags: ignoreversion
@@ -48,8 +48,8 @@ Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: 
 Filename: "{app}\{#AppExeName}"; Description: "启动 APTGuard"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
-Type: filesandordirs; Name: "{app}\captures"
-Type: filesandordirs; Name: "{app}\data"
+; 只清临时文件, 保留 data 与 captures 中的取证/审计证据
+Type: files; Name: "{app}\data\*.tmp"
 
 [Messages]
-ChineseSimplified.WelcomeLabel2=本工具用于授权范围内的安全检测与应急响应。{nl}{nl}实时抓包需先安装 Npcap; 离线 pcap 分析与系统取证不需要。{nl}{nl}即将安装 {#AppName} {#AppVersion}
+chinese.WelcomeLabel2=本工具用于授权范围内的安全检测与应急响应。{nl}{nl}实时抓包需先安装 Npcap; 离线 pcap 分析与系统取证不需要。{nl}{nl}即将安装 {#AppName} {#AppVersion}

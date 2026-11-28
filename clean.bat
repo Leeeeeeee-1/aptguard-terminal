@@ -1,7 +1,19 @@
 @echo off
+setlocal
 chcp 936 >nul
 title APTGuard 痕迹清理
 cd /d "%~dp0"
+
+fltmc >nul 2>&1
+if %errorlevel% neq 0 (
+    set "APTGUARD_SELF=%~f0"
+    powershell -NoProfile -Command "Start-Process -FilePath $env:APTGUARD_SELF -Verb RunAs" >nul 2>nul
+    if errorlevel 1 (
+        echo [!] 提权失败或UAC被取消, 请右键以管理员身份运行
+        pause
+    )
+    exit /b
+)
 
 echo.
 echo  ===== APTGuard 痕迹清理 =====

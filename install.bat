@@ -1,4 +1,5 @@
 @echo off
+setlocal
 chcp 936 >nul
 title APTGuard 安装
 cd /d "%~dp0"
@@ -38,6 +39,9 @@ echo [3/3] 创建桌面快捷方式...
 set "APTGUARD_DIR=%~dp0"
 set "APTGUARD_RUN=%~dp0run.bat"
 powershell -NoProfile -Command "$s=(New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Desktop')+'\APTGuard.lnk');$s.TargetPath=$env:APTGUARD_RUN;$s.WorkingDirectory=$env:APTGUARD_DIR;$s.Save()" >nul 2>nul
+if errorlevel 1 (
+    echo [!] 桌面快捷方式创建失败(不影响直接运行run.bat)
+)
 
 echo.
 echo [OK] 安装完成! 使用方法:

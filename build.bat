@@ -1,4 +1,5 @@
 @echo off
+setlocal
 chcp 936 >nul
 title APTGuard 一键打包(绿色版)
 cd /d "%~dp0"
@@ -18,6 +19,7 @@ if errorlevel 1 (
 echo [1/4] 安装依赖(清华镜像)...
 python -m pip install --upgrade pip -i https://pypi.tuna.tsinghua.edu.cn/simple
 python -m pip install -r requirements.txt -i https://pypi.tuna.tsinghua.edu.cn/simple
+set "PYMINOR=8"
 for /f %%v in ('python -c "import sys;print(sys.version_info[1])"') do set "PYMINOR=%%v"
 if %PYMINOR% GEQ 11 (
   python -m pip install "pyinstaller>=6,<7" -i https://pypi.tuna.tsinghua.edu.cn/simple
@@ -37,7 +39,7 @@ if exist .packaged rmdir /s /q .packaged
 mkdir .packaged
 copy /Y config.example.json .packaged\config.json >nul
 copy /Y iocs.example.json .packaged\iocs.json >nul
-python -c "import json;d=json.load(open('.packaged/config.json'));assert not d.get('intel',{}).get('api_key'), 'packaged config contains api_key'"
+python -c "import json;d=json.load(open('.packaged/config.json'));bad=[k for k,v in d.get('intel',{}).items() if 'key' in k.lower() and str(v).strip()];assert not bad,bad"
 if errorlevel 1 (
   echo [!] 净化配置校验失败
   pause

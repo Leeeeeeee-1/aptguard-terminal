@@ -1,4 +1,5 @@
 @echo off
+setlocal
 chcp 936 >nul
 title APTGuard
 cd /d "%~dp0"
@@ -34,6 +35,11 @@ if %errorlevel% neq 0 (
     echo [i] 首次运行: 自动安装依赖(清华镜像)...
     set APTGUARD_NO_PAUSE=1
     call install.bat
+    if errorlevel 1 (
+        echo [!] 依赖安装失败, 请先修复网络或离线安装
+        pause
+        exit /b 1
+    )
 )
 
 echo [i] 启动 APTGuard (关闭本窗口即停止; 痕迹清理请运行 clean.bat)...
