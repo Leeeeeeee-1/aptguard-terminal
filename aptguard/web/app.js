@@ -166,7 +166,7 @@ function confirmExecute(action, params, desc) {
     '<div class="m-body">即将执行: <b style="color:var(--accent)">' + esc(meta[action] || action) + "</b>" +
     (desc ? '<div class="m-desc">' + esc(desc) + "</div>" : "") +
     (rows ? '<table>' + rows + "</table>" : "") +
-    '<p style="margin:10px 0 0;color:var(--warn)">请确认目标条目为恶意/非业务功能。操作会写入处置日志且部分不可逆。</p>');
+    '<p style="margin:10px 0 0;color:var(--warn)">请确认目标条目为恶意/非业务功能。操作会写入处置日志; 若删除失败会自动降级禁用(保留证据)。</p>');
   $("#modalOk").onclick = async () => {
     hideModal();
     try {

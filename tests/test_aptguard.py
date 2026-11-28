@@ -625,6 +625,59 @@ class TestIntelAndCorrelation(unittest.TestCase):
         self.assertIn("score", chains[0])
 
 
+class TestDegradeFallback(unittest.TestCase):
+    def _exec_with_mock(self, action, params, fail_first_n=1):
+        """让前N次命令失败(模拟删除被拒绝), 后续命令成功(模拟降级生效)。"""
+        orig_win, orig_run = ex.IS_WINDOWS, ex.run_cmd
+        calls = []
+        counter = {"n": 0}
+        try:
+            ex.IS_WINDOWS = True
+            def fake_run(cmd, *a, **k):
+                calls.append(cmd)
+                counter["n"] += 1
+                return (1 if counter["n"] <= fail_first_n else 0, "mocked")
+            ex.run_cmd = fake_run
+            r = ex.execute_action(action, params)
+            return r, calls
+        finally:
+            ex.IS_WINDOWS, ex.run_cmd = orig_win, orig_run
+
+    def test_reg_value_degrade_empties_value(self):
+        r, calls = self._exec_with_mock(
+            "del_reg_value",
+            {"key": r"HKLM\Software\Microsoft\Windows\CurrentVersion\Run", "name": "Evil"})
+        self.assertTrue(r["ok"])
+        self.assertTrue(r.get("degraded"))
+        adds = [c for c in calls if c[0] == "reg" and "add" in c]
+        self.assertTrue(adds)
+        self.assertIn("", adds[-1])  # reg add ... /d "" /f
+
+    def test_ifeo_degrade_blocks_traversal(self):
+        evil = r"..\..\Software\Microsoft\Windows NT\CurrentVersion\Run"
+        r, calls = self._exec_with_mock("del_ifeo", {"key": evil})
+        # 删除与降级都必须拒绝路径穿越, 不能产生任何reg add
+        self.assertFalse(r["ok"])
+        self.assertFalse(any(c[0] == "reg" and "add" in c for c in calls))
+
+    def test_del_user_degrade_respects_sid(self):
+        orig = ex._user_sid
+        try:
+            ex._user_sid = lambda n: "S-1-5-21-1-2-3-500"  # 内置Administrator SID
+            r, calls = self._exec_with_mock("del_user", {"name": "RenamedAdmin"})
+            self.assertFalse(r["ok"])
+            self.assertFalse(any(c[0] == "net" and "user" in c for c in calls))
+        finally:
+            ex._user_sid = orig
+
+    def test_task_degrade_to_disable(self):
+        # task_delete 先 change 再 delete, 两次都失败才触发降级
+        r, calls = self._exec_with_mock("task_delete", {"name": "EvilTask"}, fail_first_n=2)
+        self.assertTrue(r["ok"])
+        self.assertTrue(r.get("degraded"))
+        self.assertTrue(any("disable" in str(c) for c in calls))
+
+
 class TestResponseSafety(unittest.TestCase):
     def test_ifeo_path_traversal_blocked(self):
         # 恶意key不能跳出IFEO目录删除任意注册表键
