@@ -288,21 +288,25 @@ class FlowTable(object):
 
     # ------------------------------------------------------------------
     def timeline(self, now, span=7200):
-        """近 span 秒的分钟桶报文数, O(桶数) 而非 O(流数×样本数)"""
+        """近 span 秒的分钟桶报文数；离线pcap以捕获末端为参考时间。"""
         with self.lock:
+            reference = max(self.hist) if self.hist else now
             return [{"t": b, "pkts": n} for b, n in sorted(self.hist.items())
-                    if b >= now - span]
+                    if b >= reference - span]
 
-    def list_flows(self, limit=1500, q=None, tag=None, min_bytes=0, proto=None,
+    def list_flows(self, limit=1500, offset=0, q=None, tag=None, min_bytes=0, proto=None,
                    reverse_ip_cb=None):
         """导出会话列表(按字节排序), q 支持IP/端口/进程/域名模糊搜索"""
         rows = []
         qq = (q or "").lower()
+        offset = max(0, int(offset or 0))
+        matched = 0
         with self.lock:
             vals = self.flows.values()
             if not (proto or tag or qq or min_bytes):
                 # 无过滤: 只取Top-N, 避免全量排序 O(n log n)
-                flows = heapq.nlargest(limit, vals, key=lambda f: f["bytes"])
+                flows = heapq.nlargest(min(len(self.flows), offset + limit), vals,
+                                       key=lambda f: f["bytes"])
             else:
                 flows = sorted(vals, key=lambda f: f["bytes"], reverse=True)
             for f in flows:
@@ -314,20 +318,26 @@ class FlowTable(object):
                     continue
                 if tag and tag not in f["tags"]:
                     continue
-                host = reverse_ip_cb(f["dst_ip"]) if reverse_ip_cb else ""
+                host = reverse_ip_cb(f.get("remote_ip") or f["dst_ip"]) if reverse_ip_cb else ""
+                f["hostname"] = host
                 if qq:
                     hay = "%s %s %s %s %s %s" % (f["src_ip"], f["dst_ip"],
                                                  f["process"] or "", host,
                                                  f["src_port"], f["dst_port"])
                     if qq not in hay.lower():
                         continue
+                if matched < offset:
+                    matched += 1
+                    continue
+                matched += 1
                 ts = list(self.out_samples(f))
-                deltas = [round(b - a, 1) for a, b in zip(ts[-60:], ts[-59:])]
+                recent = ts[-60:]
+                deltas = [round(b - a, 1) for a, b in zip(recent, recent[1:])]
                 rows.append({
                     "key": f["key"], "proto": f["proto"],
                     "src_ip": f["src_ip"], "src_port": f["src_port"],
                     "dst_ip": f["dst_ip"], "dst_port": f["dst_port"],
-                    "service": WELL_KNOWN_PORTS.get(f["dst_port"], ""),
+                    "service": WELL_KNOWN_PORTS.get(f.get("remote_port") or f["dst_port"], ""),
                     "packets": f["packets"], "bytes": f["bytes"],
                     "bytes_h": human_bytes(f["bytes"]),
                     "bytes_out": f.get("bytes_out", 0),
@@ -340,6 +350,26 @@ class FlowTable(object):
                     "hostname": host, "deltas": deltas,
                 })
         return rows
+
+    def count_flows(self, q=None, tag=None, min_bytes=0, proto=None, reverse_ip_cb=None):
+        """统计过滤后的会话总数，用于分页与“已截断”提示。"""
+        qq = (q or "").lower()
+        count = 0
+        with self.lock:
+            for f in self.flows.values():
+                if proto and f["proto"] != proto:
+                    continue
+                if f["bytes"] < min_bytes or (tag and tag not in f["tags"]):
+                    continue
+                if qq:
+                    host = reverse_ip_cb(f.get("remote_ip") or f["dst_ip"]) if reverse_ip_cb else (f.get("hostname") or "")
+                    hay = "%s %s %s %s %s %s" % (
+                        f["src_ip"], f["dst_ip"], f["process"] or "", host,
+                        f["src_port"], f["dst_port"])
+                    if qq not in hay.lower():
+                        continue
+                count += 1
+        return count
 
     def stats_summary(self):
         with self.lock:

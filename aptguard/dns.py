@@ -92,8 +92,6 @@ class DnsTracker(object):
                             self._ts_count += 1
                     else:
                         buf.append(ts)
-                    if rcode == 3:
-                        rec["nxdomain"] += 1
                     rec["types"][QTYPE_NAMES.get(qtype, str(qtype))] += 1
                     for label in qname.split("."):
                         if len(label) > rec["max_label_len"]:
@@ -101,6 +99,10 @@ class DnsTracker(object):
                     e = entropy(qname.split(".")[0])
                     if e > rec["max_entropy"]:
                         rec["max_entropy"] = e
+                # 关键: NXDOMAIN 是响应(qr=1,rcode=3)的属性, 必须在响应分支计数。
+                # 之前写在查询分支导致 nxdomain 恒为0, DGA检测全链路失效。
+                if is_response and rcode == 3:
+                    rec["nxdomain"] += 1
                 # 应答记录
                 rr = dns.an
                 seen_rr = 0

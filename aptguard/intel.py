@@ -40,8 +40,16 @@ INTEL_SITES = {
 }
 
 
+IOC_TYPE_ALIASES = {
+    "ip": "ip", "ips": "ip",
+    "domain": "domain", "domains": "domain",
+    "hash": "hash", "file_hash": "hash", "file_hashes": "hash",
+    "process": "process", "process_name": "process", "process_names": "process",
+}
+
+
 def sites_for(ioc_type):
-    return INTEL_SITES.get(ioc_type, [])
+    return INTEL_SITES.get(IOC_TYPE_ALIASES.get(str(ioc_type).lower(), ""), [])
 
 
 def build_urls(ioc_type, value):

@@ -161,6 +161,7 @@ def _collect_proc(cfg):
             "cmdline": evt_field(el, "CommandLine"),
             "process": evt_field(el, "NewProcessName"),
             "parent": evt_field(el, "ParentProcessName"),
+            "pid": evt_field(el, "NewProcessId"),
             "user": evt_field(el, "SubjectUserName")})
     return out
 
@@ -211,8 +212,17 @@ def collect(config):
     workers = [_collect_logons, _collect_failed, _collect_services,
                _collect_new_users, _collect_groups, _collect_audit,
                _collect_proc]
-    # 快扫跳过PowerShell脚本块/Sysmon探测(慢且非核心); 完整模式保留
-    if not bool(cfg.get("rapid", False)):
+    # "快速检测、有效处置"目标: PowerShell脚本块是APT高频落地手法, 快扫也必须采集。
+    # 快扫只降条数(30)不跳过; Sysmon探测保持快扫跳过(仅探测不参与研判)。
+    rapid = bool(cfg.get("rapid", False))
+    if rapid:
+        def _collect_ps_fast(c):
+            c2 = dict(c)
+            c2["powershell_max"] = min(int(c.get("powershell_max", 100)), 30)
+            return _collect_ps(c2)
+        _collect_ps_fast.__name__ = "_collect_ps"
+        workers.append(_collect_ps_fast)
+    else:
         workers += [_collect_ps, _collect_sysmon]
     with ThreadPoolExecutor(max_workers=min(8, len(workers))) as ex:
         parts = list(ex.map(_safe, workers))

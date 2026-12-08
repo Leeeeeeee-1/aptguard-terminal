@@ -236,6 +236,23 @@ def looks_mimic(name):
     return ""
 
 
+def looks_masquerade(name, path):
+    """精确系统进程名但位于非常规目录 → 判定为伪装( attacker 把恶意exe直接命名svchost.exe)。
+    返回被模仿名或空。合法系统进程必须在 System32/SysWOW64 下。"""
+    n = str(name or "").lower().strip().replace("\\", "/").rsplit("/", 1)[-1]
+    if n not in CRITICAL_SYSTEM_NAMES:
+        return ""
+    p = str(path or "").lower().replace("/", "\\")
+    if not p:
+        return ""  # 无路径信息时不误判
+    # 合法系统目录: 不放行整个 C:\Windows，根目录下的同名 exe 常是伪装载荷。
+    for prefix in ("c:\\windows\\system32\\", "c:\\windows\\syswow64\\",
+                   "%systemroot%\\system32\\"):
+        if p.startswith(prefix):
+            return ""
+    return n  # 精确系统名却在Temp/AppData/下载目录 → 伪装
+
+
 def parse_command_path(data):
     """从启动项数据中提取第一个可执行文件路径"""
     if not data:

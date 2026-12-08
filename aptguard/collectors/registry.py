@@ -123,7 +123,7 @@ def collect(rapid=False):
             if field in values:
                 data = values[field][1]
                 out["lsa"][field.replace(" ", "_").lower()] = [
-                    x for x in re.split(r"[\s]+", data) if x]
+                    x for x in re.split(r"\\0|\s+", data) if x]
 
     # ------------------------------------------------ IFEO Debugger 劫持(单条递归查询)
     for sk, data in _reg_recursive_value(IFEO_PATH, "Debugger", timeout=15 if rapid else 40):

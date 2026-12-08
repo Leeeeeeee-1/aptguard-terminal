@@ -155,8 +155,10 @@ def local_users():
         return out
     for line in lines[2:]:
         low = line.strip().lower()
-        if low.startswith("命令") or "completed" in low or set(low) <= {"-", " "}:
+        if low.startswith("命令") or "completed" in low:
             break
+        if set(low) <= {"-", " ", "_"}:
+            continue
         out.extend(t.strip() for t in line.split() if t.strip())
     return out
 

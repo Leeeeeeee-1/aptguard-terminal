@@ -54,6 +54,9 @@ def build_demo_system():
             {"proto": "TCP", "laddr": "192.168.1.66", "lport": 49780,
              "raddr": "192.168.1.20", "rport": 445, "state": "ESTABLISHED",
              "pid": 4, "name": "System"},
+            {"proto": "TCP", "laddr": "192.168.1.66", "lport": 49890,
+             "raddr": "94.130.116.90", "rport": 3333, "state": "ESTABLISHED",
+             "pid": 5340, "name": "msbuild.exe"},
         ],
         "autostart": {
             "run_keys": [
@@ -100,11 +103,14 @@ def build_demo_system():
                 {"type": "2-交互式登录", "count": 9, "last": ts(300), "ips": [], "users": ["PC-FIN-023\\fin"]},
             ],
             "rdp_logons": [{"time": ts(1800), "user": "helpdesk", "src_ip": "10.20.30.40"},
-                           {"time": ts(2600), "user": "helpdesk", "src_ip": "10.20.30.40"}],
+                           {"time": ts(2600), "user": "helpdesk", "src_ip": "10.20.30.40"},
+                           {"time": ts(1800), "user": "admin", "src_ip": "185.220.101.44"}],
             "failed_logons": [
                 {"src_ip": "10.20.30.40", "user": "administrator", "count": 63, "last": ts(120)},
                 {"src_ip": "10.20.30.40", "user": "fin", "count": 21, "last": ts(140)},
                 {"src_ip": "10.20.30.41", "user": "administrator", "count": 12, "last": ts(400)},
+                # 爆破成功后RDP登录案例: 爆破在1900秒前, RDP在1800秒前(10分钟后)
+                {"src_ip": "185.220.101.44", "user": "admin", "count": 72, "last": ts(1900)},
             ],
             "service_installs": [
                 {"time": ts(3600), "name": "WinRmSvcX",

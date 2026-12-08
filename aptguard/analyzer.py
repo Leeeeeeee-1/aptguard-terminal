@@ -7,6 +7,7 @@ from collections import defaultdict
 from .util import (is_private_ip, is_multicast_or_broadcast, domain_suffix_match,
                    human_bytes)
 from .threat import finding, _act
+from .geoip import is_china_ip
 
 
 def _tag(flow, tag):
@@ -47,6 +48,13 @@ def analyze(table, dns, config, iocs):
     beacon_ports_black = set(config.get("beacon_port_blacklist", []))
     ioc_ips = {str(x).lower() for x in iocs.get("ips", [])}
     ioc_domains = {str(x).lower().rstrip(".") for x in iocs.get("domains", []) if str(x).strip()}
+    # 内置高置信度IOC并入匹配(仅置信度>=80的硬指标; 低置信度TLD线索只做富化不告警)
+    if config.get("intel.builtin_enrich", True):
+        from .ir_intel import MAL_IPS, MAL_DOMAINS
+        ioc_ips.update(k.lower() for k, m in MAL_IPS.items()
+                       if int(m.get("confidence", 0)) >= 80)
+        ioc_domains.update(k.lower().rstrip(".") for k, m in MAL_DOMAINS.items()
+                           if int(m.get("confidence", 0)) >= 80)
 
     with table.lock:
         flows = list(table.flows.values())
@@ -184,7 +192,9 @@ def analyze(table, dns, config, iocs):
     min_hosts = int(thr.get("lateral_min_hosts", 10))
     high_ports = {445: "SMB", 139: "NetBIOS", 3389: "RDP", 135: "RPC", 5985: "WinRM", 5986: "WinRM-HTTPS", 22: "SSH"}
     for (proto, dport), ips in lateral_groups.items():
-        if len(ips) < min_hosts:
+        # 高价值横向端口3台即报慢速横向; 其他端口仍需达到阈值
+        threshold = 3 if dport in (445, 3389, 5985, 5986) else min_hosts
+        if len(ips) < threshold:
             continue
         pname = high_ports.get(dport, "%s" % dport)
         findings.append(finding(
@@ -203,8 +213,10 @@ def analyze(table, dns, config, iocs):
 
     # ------------------------------------------------ 纵向扫描(单目标多端口)
     vert_ports = defaultdict(set)
+    flows_by_remote = defaultdict(list)
     for f in flows:
         rip = f.get("remote_ip") or f["dst_ip"]
+        flows_by_remote[rip].append(f)
         rport = f.get("remote_port") or f["dst_port"]
         if not rip or rip in host_ips or is_multicast_or_broadcast(rip):
             continue
@@ -222,9 +234,7 @@ def analyze(table, dns, config, iocs):
         if len(ports) < min_ports:
             continue
         scanned_ips.add(rip)
-        _tag_flow_keys = [f for f in flows
-                          if (f.get("remote_ip") or f["dst_ip"]) == rip]
-        for f in _tag_flow_keys:
+        for f in flows_by_remote.get(rip, ()):
             _tag(f, "纵向扫描")
         findings.append(finding(
             "medium", "疑似纵向端口扫描(单目标多端口)", "T1046",
@@ -243,9 +253,8 @@ def analyze(table, dns, config, iocs):
     for rip, ports in vert_ports.items():
         if rip in scanned_ips:
             continue
-        rel = [f for f in flows
-               if (f.get("remote_ip") or f["dst_ip"]) == rip
-               and f["src_ip"] in host_ips]
+        rel = [f for f in flows_by_remote.get(rip, ())
+               if f["src_ip"] in host_ips]
         total_rst = sum(f["rst"] for f in rel)
         total_pkts = sum(f["packets"] for f in rel)
         if total_rst < rst_min or total_pkts <= 0 or total_rst / total_pkts < rst_ratio:
@@ -389,9 +398,11 @@ def analyze(table, dns, config, iocs):
             continue
         out_b = f.get("bytes_out", 0)
         in_b = f["bytes"] - out_b
+        # 只判双向会话的比例; 纯单向上传(in_b=0)由"单会话大流量/低速分片"规则覆盖,
+        # 否则会与前者重复告警(见 test_exfil_dedup_single_vs_aggregate)。
         if out_b < exfil_up_min or in_b <= 0:
             continue
-        if out_b / max(1, in_b) < exfil_ratio:
+        if out_b / in_b < exfil_ratio:
             continue
         rip = f.get("remote_ip") or f["dst_ip"]
         host = dns.reverse(rip)
@@ -409,6 +420,8 @@ def analyze(table, dns, config, iocs):
 
     # ------------------------------------------------ DNS 异常(隧道/DGA)
     findings.extend(dns_findings(dns, config, whitelist))
+    # 境外域名风险加权(无IOC库时的本地兜底; 境外≠恶意, 需组合信号)
+    findings.extend(foreign_domain_findings(dns, config, whitelist))
 
     # 内置情报内联富化(纯内存 O(1) 查表, 不联网/不读盘; 研判期一次遍历)
     if config.get("intel.builtin_enrich", True):
@@ -569,6 +582,53 @@ def dns_findings(dns, config, whitelist):
                       "涉及TLD: %s" % ", ".join(sorted(dga["tlds"])[:10]),
                       "样例: %s" % ", ".join(dga["names"][:5])],
             recommendation="定位发起大量解析的进程; 封禁相关域名; DGA 常用于C2冗余链路。"))
+    return findings
+
+
+def foreign_domain_findings(dns, config, whitelist):
+    """境外域名风险加权研判(本地兜底, 无需IOC库)。
+
+    原则: 境外IP ≠ 恶意。只有"境外 + 高风险TLD/随机域名/查询失败"组合
+    达到权重阈值才告警, 且措辞为"需核实"而非"恶意"。
+    """
+    from .geoip import assess_domain
+    from .util import entropy
+    findings = []
+    thr = config.get("analysis", {})
+    min_weight = int(thr.get("foreign_domain_min_weight", 45))
+    # 必须有境外解析IP才研判 —— 否则只是随机子域/DGA, 应由DGA规则处理, 避免刷屏
+    grouped = {}  # base -> {ips, reasons, names, max_weight}
+    for rec in dns.stats(limit=20000):
+        name = rec["name"]
+        if domain_suffix_match(name, whitelist):
+            continue
+        foreign = [ip for ip in (rec["ips"] or []) if is_china_ip(ip) is False]
+        if not foreign:
+            continue  # 无境外IP → 不属于"境外域名"研判范畴
+        a = assess_domain(name, rec["ips"], count=rec["count"],
+                          entropy=rec.get("max_entropy", 0) or 0,
+                          nxdomain=rec.get("nxdomain", 0))
+        if a["weight"] < min_weight:
+            continue
+        base = rec["base"]
+        st = grouped.setdefault(base, {"ips": set(), "reasons": set(),
+                                       "names": [], "max_weight": 0})
+        st["ips"].update(foreign)
+        st["reasons"].update(a["reasons"])
+        st["names"].append(name)
+        st["max_weight"] = max(st["max_weight"], a["weight"])
+
+    for base, st in grouped.items():
+        sev = "medium" if st["max_weight"] >= 60 else "low"
+        findings.append(finding(
+            sev, "境外域名需核实(非判定恶意)", "T1071.001",
+            description="域名 %s 解析到境外IP且带有 %d 分风险特征(境外≠恶意, 请结合业务核实)" % (
+                base, st["max_weight"]),
+            evidence=["解析IP: %s" % ", ".join(sorted(st["ips"])[:5]),
+                      "风险依据: " + "; ".join(sorted(st["reasons"])),
+                      "涉及域名数: %d, 样例: %s" % (len(st["names"]), ", ".join(st["names"][:3]))],
+            recommendation="核实该域名是否为公司业务/常用服务: 若是正常境外服务可加入白名单; 若不认识, 建议封禁并排查发起解析的进程。",
+            intel={"domains": [base], "ips": sorted(st["ips"])[:5]}))
     return findings
 
 

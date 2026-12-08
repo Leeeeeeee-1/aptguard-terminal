@@ -549,9 +549,16 @@ def _disable_fallback(action_type, params):
                     "fallback_action": "rename_file"}
 
     def unbind_wmi():
+        target = ""
+        if action_type in ("wmi_remove_consumer", "wmi_remove_filter"):
+            target = _wmi_name(params.get("name"))
+            if not target:
+                return None
+        where = (" | Where-Object { $_.Consumer -like '*\\%s' -or $_.Filter -like '*\\%s' }" %
+                 (target, target)) if target else ""
         rc, out = run_cmd(["powershell", "-NoProfile", "-NonInteractive",
                            "-Command", "Get-WmiObject -Namespace root\\subscription "
-                           "-Class __FilterToConsumerBinding | Remove-WmiObject"],
+                           "-Class __FilterToConsumerBinding%s | Remove-WmiObject" % where],
                           timeout=40)
         if rc == 0:
             return {"ok": True,
@@ -607,17 +614,30 @@ def _disable_fallback(action_type, params):
     return None
 
 
-def execute_action(action_type, params):
-    """执行处置动作(仅Windows)。返回 {ok, output}。"""
+def validate_action(action_type, params):
+    """所有执行入口共用的动作/必填参数校验，返回错误文本或空字符串。"""
     meta = ACTIONS.get(action_type)
     if not meta:
-        return _fail("未知动作: %s" % action_type)
+        return "未知动作: %s" % action_type
+    if params is None:
+        params = {}
+    if not isinstance(params, dict):
+        return "params必须是对象"
+    missing = [k for k in meta["params"] if k not in params]
+    if missing:
+        return "参数缺失: %s" % ", ".join(missing)
+    return ""
+
+
+def execute_action(action_type, params):
+    """执行处置动作(仅Windows)。返回 {ok, output}。"""
+    error = validate_action(action_type, params)
+    if error:
+        return _fail(error)
     if not IS_WINDOWS:
         return _fail("处置执行仅支持Windows环境(当前为演示/分析模式)")
     params = params or {}
-    missing = [k for k in meta["params"] if k not in params]
-    if missing:
-        return _fail("参数缺失: %s" % ", ".join(missing))
+    meta = ACTIONS[action_type]
     try:
         result = meta["handler"](*[params[k] for k in meta["params"]])
     except TypeError as e:
@@ -625,7 +645,26 @@ def execute_action(action_type, params):
     except Exception as e:
         result = _fail("执行异常: %s" % e)
 
-    # 删除/隔离失败 → 降级禁用(让恶意项失效但保留证据)
+    # 管理员失败 → SYSTEM提权 → 夺权重试(有效处置)
+    if not result.get("ok"):
+        try:
+            from .elevate import system_retry_with_ownership, system_command
+            if system_command(action_type, params):
+                elevated = system_retry_with_ownership(
+                    action_type, params, lambda p: system_command(action_type, p))
+                if elevated.get("ok"):
+                    why = ("SYSTEM+夺权" if elevated.get("ownership_taken") else "SYSTEM提权")
+                    result = {"ok": True,
+                              "output": "管理员失败, 已通过%s成功: %s" % (
+                                  why, elevated.get("output", "")),
+                              "elevated": True,
+                              "ownership_taken": bool(elevated.get("ownership_taken"))}
+                elif elevated.get("output"):
+                    result["output"] += " | " + elevated["output"]
+        except Exception as e:
+            result["output"] += " | 提权/夺权异常: %s" % e
+
+    # 仍失败 → 降级禁用(让恶意项失效但保留证据)
     if not result.get("ok"):
         try:
             fb = _disable_fallback(action_type, params)

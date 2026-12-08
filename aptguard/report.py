@@ -11,19 +11,87 @@ _SEV_COLOR = {"critical": "#ff4d5e", "high": "#ff9f43", "medium": "#4ea8ff",
               "low": "#9aa7b8"}
 
 
+def _persist_lineage_summary(state, system, dns_rows):
+    """报告用: 从持久化项提取溯源摘要(谁创建/用途/联网目标/关联)"""
+    try:
+        from .lineage import enrich_system
+        enriched = enrich_system(system, dns_rows, state.config.iocs())
+        out = []
+        au = enriched.get("autostart") or {}
+        groups = [("开机启动项", au.get("run_keys") or []),
+                  ("计划任务", au.get("scheduled_tasks") or []),
+                  ("系统服务", (enriched.get("events") or {}).get("service_installs") or []),
+                  ("WMI订阅", au.get("wmi_subscriptions") or [])]
+        for cat, items in groups:
+            for it in items:
+                lin = it.get("lineage") or {}
+                if not lin:
+                    continue
+                out.append({
+                    "category": cat,
+                    "name": str(it.get("name") or it.get("key") or "")[:60],
+                    "creator": lin.get("creator", ""),
+                    "purpose": (lin.get("purpose") or [])[:2],
+                    "network": (lin.get("network") or [])[:3],
+                    "correlation": (lin.get("correlation") or [])[:2],
+                    "risk": lin.get("risk", "low"),
+                    "summary": lin.get("summary", ""),
+                })
+        return out
+    except Exception:
+        return []
+
+
 def build_report(state):
     findings = state.all_findings()
     risk = risk_summary(findings)
     flows = state.table.list_flows(limit=300, reverse_ip_cb=state.dns.reverse)
     dns_rows = state.dns.stats(limit=100)
+    from .analyzer import dns_flags
+    whitelist = state.config.get("whitelist_domains", [])
+    for rec in dns_rows:
+        rec["flags"] = dns_flags(rec, state.config, whitelist)
     topo = state.topology()
     attack = attack_summary(findings)
     system = state.system or {}
+    # 通俗研判层: 给告警附非技术用户可读的"大白话+要不要管"
+    from . import explain as _explain
+    for f in findings:
+        f["explain"] = _explain.explain_finding(f)
 
     overview = state.table.stats_summary()
     cap = state.engine.status()
 
+    # 可视化聚合(与主界面 /api/visual 同源)
+    from collections import Counter, defaultdict
+    tactic_sev = defaultdict(Counter)
+    for f in findings:
+        att = f.get("attack") or {}
+        for part in str(att.get("tactic") or "未映射").split("/"):
+            tactic_sev[part.strip()][f["severity"]] += 1
+    sev_src = {"network": Counter(), "system": Counter()}
+    for f in findings:
+        sev_src[f.get("source", "network")][f["severity"]] += 1
+    buckets = defaultdict(Counter)
+    for f in findings:
+        try:
+            b = int(float(f.get("time", 0)) // 300) * 300
+            buckets[b][f["severity"]] += 1
+        except Exception:
+            pass
+    proto_ct = Counter()
+    with state.table.lock:
+        for fl in state.table.flows.values():
+            proto_ct[fl["proto"]] += 1
+    visual = {
+        "tactic": {k: dict(v) for k, v in tactic_sev.items()},
+        "sev_src": {k: dict(v) for k, v in sev_src.items()},
+        "buckets": [{"t": t, **dict(v)} for t, v in sorted(buckets.items())],
+        "protocols": [{"name": k, "value": v} for k, v in proto_ct.most_common(10)],
+    }
+
     data = {
+        "visual": visual,
         "risk": risk,
         "overview": overview,
         "capture": {"running": cap["running"], "iface": cap["iface"],
@@ -46,6 +114,8 @@ def build_report(state):
                 "failed_logons": sum(x.get("count", 0) for x in (system.get("events") or {}).get("failed_logons") or []),
             },
         },
+        # 持久化项溯源摘要(谁创建/用途/联网目标/关联性)
+        "lineage": _persist_lineage_summary(state, system, dns_rows),
         "respond": generate_response_script(findings, "bat"),
         "generated": fmt_ts(__import__("time").time()),
     }
@@ -89,6 +159,10 @@ _TEMPLATE = r"""<!doctype html>
   .evid{color:#8fa4bd;font-size:12px;white-space:pre-wrap}
   pre{background:#101a2e;border:1px solid #223252;border-radius:8px;padding:12px;white-space:pre-wrap;word-break:break-all}
   #topo{width:100%;height:520px;background:#0e1729;border:1px solid #223252;border-radius:10px}
+  .vizgrid{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}
+  .vizcard{flex:1;min-width:320px;background:#0e1729;border:1px solid #223252;border-radius:10px;padding:10px 12px}
+  .vizcard h3{margin:0 0 6px;font-size:13px;color:#9fb4cf}
+  .vchart{width:100%;height:240px}
   .muted{color:#7f95ad}
 </style>
 <script>__ECHARTS__</script>
@@ -105,23 +179,34 @@ _TEMPLATE = r"""<!doctype html>
   <div id="topo"></div>
   <div class="sub" style="margin-top:6px">节点大小=流量规模; 红色=告警关联; 虚线=DNS查询/解析; 点击节点/连线可查看tooltip。</div>
 
-  <h2>二、告警与威胁研判(<span id="fCount"></span>)</h2>
+  <h2>二、态势可视化</h2>
+  <div class="vizgrid">
+    <div class="vizcard"><h3>ATT&amp;CK 战术热力矩阵</h3><div id="rTactic" class="vchart"></div></div>
+    <div class="vizcard"><h3>告警趋势(按严重度)</h3><div id="rTrend" class="vchart"></div></div>
+    <div class="vizcard"><h3>协议分布</h3><div id="rProto" class="vchart"></div></div>
+  </div>
+
+  <h2>三、告警与威胁研判(<span id="fCount"></span>)</h2>
   <table id="fTable"><thead><tr><th style="width:60px">等级</th><th style="width:110px">ATT&amp;CK</th><th style="width:230px">告警</th><th>证据与建议</th></tr></thead><tbody></tbody></table>
 
-  <h2>三、ATT&amp;CK 映射</h2>
+  <h2>四、ATT&amp;CK 映射</h2>
   <table id="aTable"><thead><tr><th style="width:110px">技术ID</th><th style="width:230px">技术名称</th><th style="width:130px">战术</th><th style="width:70px">命中</th><th>相关告警</th></tr></thead><tbody></tbody></table>
 
-  <h2>四、重点网络会话(Top 300)</h2>
+  <h2>五、重点网络会话(Top 300)</h2>
   <table id="tTable"><thead><tr><th>协议</th><th>来源</th><th>目的</th><th>域名</th><th>进程</th><th>流量</th><th>报文</th><th>标签</th></tr></thead><tbody></tbody></table>
 
-  <h2>五、DNS 请求分析(Top 100)</h2>
+  <h2>六、DNS 请求分析(Top 100)</h2>
   <table id="dTable"><thead><tr><th>域名</th><th>请求</th><th>NXDOMAIN</th><th>解析IP</th><th>特征</th></tr></thead><tbody></tbody></table>
 
-  <h2>六、系统取证摘要</h2>
+  <h2>七、持久化项溯源研判(谁创建/用途/联网目标)</h2>
+  <div class="sub" style="margin-bottom:8px">下列说明基于本机日志与流量自动关联; 境外≠恶意, 请结合业务核实。</div>
+  <table id="lineageTable"><thead><tr><th style="width:90px">类型</th><th style="width:170px">项目</th><th style="width:130px">创建者</th><th>用途 / 联网目标 / 关联线索</th></tr></thead><tbody></tbody></table>
+
+  <h2>八、系统取证摘要</h2>
   <table id="sTable"></table>
   <div class="sub" id="sysNote"></div>
 
-  <h2>七、处置命令清单(bat 预览)</h2>
+  <h2>九、处置命令清单(bat 预览)</h2>
   <pre id="respond"></pre>
   <div class="sub">※ 请先逐条人工确认, 在管理员环境下执行。</div>
 </div>
@@ -185,8 +270,46 @@ fb.innerHTML = DATA.findings.map(function(f){
     + enr.slice(0,4).map(function(x){return esc(x.indicator||'')+' ['+esc(x.source||'builtin')
       +(x.family?' · '+esc(x.family):'')+(x.confidence?' · 置信'+esc(x.confidence):'')+']';}).join('; ')+'</div>';
   var att = f.attack||{};
-  return '<tr><td>'+sevTag(f.severity)+'</td><td>'+esc(att.id||'')+'<br><span class="muted">'+esc(att.name||'')+'</span></td><td><b>'+esc(f.title)+'</b>'+fam+'<br><span class="evid">'+esc(f.description)+'</span></td><td><div class="evid">'+ev+'</div>'+intel+trace+'<div style="margin-top:6px;color:#7ee787;font-size:12px">建议: '+esc(f.recommendation)+'</div></td></tr>';
+  var plain = (f.explain&&f.explain.plain) ? '<div style="margin:5px 0;padding:6px 9px;background:#122b3d;border-left:3px solid #38bdf8;border-radius:4px;color:#b9d9f0">🗣 '+esc(f.explain.plain)+'<br><b style="color:#7ee787">要不要管:</b> '+esc(f.explain.action_hint||'')+'</div>' : '';
+  return '<tr><td>'+sevTag(f.severity)+'</td><td>'+esc(att.id||'')+'<br><span class="muted">'+esc(att.name||'')+'</span></td><td><b>'+esc(f.title)+'</b>'+fam+'<br><span class="evid">'+esc(f.description)+'</span></td><td>'+plain+'<div class="evid">'+ev+'</div>'+intel+trace+'<div style="margin-top:6px;color:#7ee787;font-size:12px">建议: '+esc(f.recommendation)+'</div></td></tr>';
 }).join('') || '<tr><td colspan=4 class="muted">未发现告警</td></tr>';
+
+// ===== 态势可视化 =====
+(function(){
+  var V=DATA.visual||{};
+  var SEVS=['critical','high','medium','low'];
+  var CN={critical:'严重',high:'高危',medium:'中危',low:'低危'};
+  var HEX={critical:'#ff4d5e',high:'#ff9f43',medium:'#4ea8ff',low:'#9aa7b8'};
+  // 战术热力
+  var tm=V.tactic||{}, tactics=Object.keys(tm), hdata=[];
+  tactics.forEach(function(t,yi){SEVS.forEach(function(s,xi){hdata.push([xi,yi,tm[t][s]||0]);});});
+  echarts.init(document.getElementById('rTactic')).setOption({
+    backgroundColor:'transparent', tooltip:{position:'top',formatter:function(p){
+      return esc(tactics[p.value[1]])+' · '+CN[SEVS[p.value[0]]]+': <b>'+p.value[2]+'</b>';}},
+    grid:{left:100,right:12,top:8,bottom:24},
+    xAxis:{type:'category',data:SEVS.map(function(s){return CN[s];}),axisLabel:{color:'#8fa4bd',fontSize:10}},
+    yAxis:{type:'category',data:tactics,axisLabel:{color:'#8fa4bd',fontSize:10}},
+    visualMap:{min:0,max:Math.max(3,Math.max.apply(null,hdata.map(function(d){return d[2];}))),
+      orient:'horizontal',left:'center',bottom:0,inRange:{color:['#16233d','#1e5a8f','#38bdf8','#ff9f43','#ff4d5e']},
+      textStyle:{color:'#8fa4bd',fontSize:10}},
+    series:[{type:'heatmap',data:hdata,label:{show:true,color:'#fff',fontSize:10}}]
+  });
+  // 告警趋势
+  var bk=V.buckets||[];
+  echarts.init(document.getElementById('rTrend')).setOption({
+    backgroundColor:'transparent', tooltip:{trigger:'axis'},
+    legend:{top:0,textStyle:{color:'#8fa4bd',fontSize:10},data:SEVS.map(function(s){return CN[s];})},
+    grid:{left:38,right:10,top:24,bottom:20},
+    xAxis:{type:'category',data:bk.map(function(r){return new Date(r.t*1000).toISOString().slice(5,16).replace('T',' ');}),axisLabel:{color:'#8fa4bd',fontSize:10}},
+    yAxis:{type:'value',axisLabel:{color:'#8fa4bd',fontSize:10},splitLine:{lineStyle:{color:'#1d2c4a'}}},
+    series:SEVS.map(function(s){return {name:CN[s],type:'bar',stack:'a',data:bk.map(function(r){return r[s]||0;}),itemStyle:{color:HEX[s]}};})
+  });
+  // 协议分布
+  echarts.init(document.getElementById('rProto')).setOption({
+    backgroundColor:'transparent',tooltip:{trigger:'item'},
+    series:[{type:'pie',radius:['25%','70%'],roseType:'area',label:{color:'#8fa4bd',fontSize:10,formatter:'{b}\n{c}'},data:V.protocols||[]}]
+  });
+})();
 
 // ATT&CK
 var ab=document.querySelector('#aTable tbody');
@@ -205,6 +328,19 @@ var db=document.querySelector('#dTable tbody');
 db.innerHTML = DATA.dns.map(function(r){
   return '<tr><td>'+esc(r.name)+'</td><td>'+r.count+'</td><td>'+r.nxdomain+'</td><td class="muted">'+esc((r.ips||[]).join(', '))+'</td><td>'+esc((r.flags||[]).join(','))+'</td></tr>';
 }).join('');
+
+// 持久化项溯源研判
+var lb=document.querySelector('#lineageTable tbody');
+lb.innerHTML = (DATA.lineage||[]).map(function(l){
+  var net=(l.network||[]).map(function(n){
+    return '<div style="margin:2px 0">🌐 '+esc(n.domain)+' → '+esc((n.ips||[]).join(',')||'未解析')+
+      ' <span style="color:'+(n.ioc?'#ff4d5e':n.region==='境外'?'#ff9f43':'#7ee787')+'">'+esc(n.note||'')+'</span></div>';
+  }).join('');
+  var corr=(l.correlation||[]).length?'<div style="color:#ffc44d">🔗 '+esc(l.correlation.join('；'))+'</div>':'';
+  return '<tr><td>'+esc(l.category)+'</td><td><b>'+esc(l.name)+'</b></td><td>'+esc(l.creator||'')+'</td>'+
+    '<td><div>'+esc((l.purpose||[]).join('、'))+'</div>'+net+corr+
+    (l.summary?'<div class="muted" style="margin-top:4px">'+esc(l.summary)+'</div>':'')+'</td></tr>';
+}).join('') || '<tr><td colspan="4" class="muted">未采集到持久化项</td></tr>';
 
 // 系统摘要
 var sc=DATA.system.counts;

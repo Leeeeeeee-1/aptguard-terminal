@@ -16,7 +16,8 @@ from .util import now_ts, fmt_ts, is_admin, decode_smart
 from .config import WEB_DIR, CAPTURES_DIR, DATA_DIR
 from .collectors.system import collect_all, host_info
 from . import family_db, intel
-from .execute import execute_action, read_audit, list_actions, audit as audit_action
+from .execute import execute_action, read_audit, list_actions, audit as audit_action, validate_action
+from .elevate import elevation_status, system_retry_with_ownership, system_command
 
 
 class AppState(object):
@@ -32,6 +33,7 @@ class AppState(object):
         self.system_time = None
         self.system_error = ""
         self.demo = False
+        self.incident_mode = False  # 应急模式: 强制离线, 禁止任何外发查询
         self.bind_host = None       # 实际Web监听地址(main.py 启动时回填)
         self.started_at = now_ts()
         self._net_cache = (0, (-1, -1), [])
@@ -59,10 +61,12 @@ class AppState(object):
         return findings
 
     def system_findings(self):
-        key = (self.system_time, self.config.iocs_stamp())
+        stats = self.table.stats_summary()
+        key = (self.system_time, self.config.iocs_stamp(), stats["flows"], stats["packets"])
         if self._sys_cache[0] == key and self._sys_cache[1] is not None:
             return self._sys_cache[1]
-        res = analyze_system(self.system, self.config.iocs(), self.config)
+        res = analyze_system(self.system, self.config.iocs(), self.config,
+                             network_findings=self.network_findings())
         self._sys_cache = (key, res)
         return res
 
@@ -254,6 +258,7 @@ def create_app(state):
             "csrf_token": state.csrf_token,
             "demo": state.demo,
             "admin": is_admin(),
+            "elevation": elevation_status(),
             "python": os.sys.version.split()[0],
             "platform": "%s %s" % (host.get("system"), host.get("release")),
             "host": host,
@@ -348,21 +353,41 @@ def create_app(state):
             limit = min(max(1, int(request.args.get("limit", 1200))), 5000)
         except (TypeError, ValueError):
             limit = 1200
-        rows = state.table.list_flows(limit=limit, q=q, tag=tag,
+        try:
+            offset = min(max(0, int(request.args.get("offset", 0))), 120000)
+        except (TypeError, ValueError):
+            offset = 0
+        rows = state.table.list_flows(limit=limit, offset=offset, q=q, tag=tag,
                                       proto=proto or None,
                                       reverse_ip_cb=state.dns.reverse)
-        return _json({"rows": rows, "total": len(rows)})
+        total = state.table.stats_summary()["flows"] if not (q or tag or proto) else 0
+        if total == 0:
+            total = state.table.count_flows(q=q, tag=tag, proto=proto or None,
+                                            reverse_ip_cb=state.dns.reverse)
+        return _json({"rows": rows, "total": total,
+                      "offset": offset, "limit": limit})
 
     # ------------------------------------------------ DNS
     @app.route("/api/dns")
     def api_dns():
         wl = state.config.get("whitelist_domains", [])
         from .analyzer import dns_flags
+        from .geoip import assess_domain
         rows = []
         for rec in state.dns.stats(limit=3000):
             rec["flags"] = dns_flags(rec, state.config, wl)
+            a = assess_domain(rec["name"], rec.get("ips") or [],
+                              count=rec["count"],
+                              entropy=rec.get("max_entropy", 0) or 0,
+                              nxdomain=rec.get("nxdomain", 0))
+            # 无解析IP的NXDOMAIN域名(典型DGA)归为"未解析", 不冒充境外研判
+            if not (rec.get("ips") or []) and rec.get("nxdomain", 0) > 0:
+                a = {"region": "unresolved", "level": "none", "weight": 0,
+                     "reasons": ["域名未成功解析(NXDOMAIN), 归属无法判断"]}
+            rec["geo"] = {"region": a["region"], "level": a["level"],
+                          "weight": a["weight"], "reasons": a["reasons"]}
             rows.append(rec)
-        rows.sort(key=lambda r: (len(r["flags"]), r["count"]), reverse=True)
+        rows.sort(key=lambda r: (r["geo"]["weight"], len(r["flags"]), r["count"]), reverse=True)
         return _json({"rows": rows, "ip_domains": state.dns.ip_domain_map()})
 
     # ------------------------------------------------ 时间线(近2小时, 采样)
@@ -377,6 +402,9 @@ def create_app(state):
     @app.route("/api/findings")
     def api_findings():
         findings = state.all_findings()
+        from . import explain as _explain
+        for f in findings:
+            f["explain"] = _explain.explain_finding(f)
         return _json({"rows": findings,
                       "risk": risk_summary(findings),
                       "attack": attack_summary(findings)})
@@ -388,7 +416,32 @@ def create_app(state):
             return _json({"supported": False,
                           "note": "尚未采集。点击右上角【采集系统取证】。",
                           "running": state.system_running})
-        return _json(state.system)
+        # 溯源研判层: 谁创建/用途/联网目标(IOC/境外/官方)/创建者关联
+        from . import lineage as _lineage
+        sys = _lineage.enrich_system(
+            state.system, state.dns.stats(limit=3000), state.config.iocs())
+        # 通俗研判层: 给每条持久化项附"大白话+能不能删+误报自检", 不触动原始数据
+        from . import explain as _explain
+        au = sys.setdefault("autostart", {})
+        explain_targets = [
+            ("autostart", "run_keys", "run_key"),
+            ("autostart", "scheduled_tasks", "task"),
+            ("autostart", "service_dlls", "service"),
+            ("autostart", "wmi_subscriptions", "wmi"),
+            ("autostart", "ifeo", "ifeo"),
+            ("autostart", "startup_folders", "startup_file"),
+            ("events", "service_installs", "service"),
+        ]
+        for group, key, cat in explain_targets:
+            container = sys.setdefault(group, {})
+            items = list(container.get(key) or [])
+            for it in items:
+                it["explain"] = _explain.explain_item(
+                    cat, it.get("name") or it.get("key"),
+                    it.get("data") or it.get("action") or it.get("path") or
+                    it.get("command") or it.get("filter"))
+            container[key] = items
+        return _json(sys)
 
     @app.route("/api/system/refresh", methods=["POST"])
     def api_system_refresh():
@@ -407,6 +460,73 @@ def create_app(state):
     @app.route("/api/chains")
     def api_chains():
         return _json({"rows": state.attack_chains()})
+
+    # ------------------------------------------------ 可视化聚合数据
+    @app.route("/api/visual")
+    def api_visual():
+        """一次返回所有可视化图表所需聚合数据, 避免前端多次请求。
+        包含: 严重度x来源分布、攻击战术矩阵、告警时间桶、协议/端口分布、攻击链甘特数据。"""
+        from collections import Counter, defaultdict
+        fs = state.all_findings()
+
+        # 1) 严重度 x 来源
+        matrix = {"network": Counter(), "system": Counter()}
+        for f in fs:
+            src = f.get("source", "network")
+            matrix.setdefault(src, Counter())[f["severity"]] += 1
+
+        # 2) ATT&CK 战术矩阵(战术 -> [严重度计数])
+        tactic_sev = defaultdict(Counter)
+        for f in fs:
+            att = f.get("attack") or {}
+            tc = att.get("tactic") or "未映射"
+            # 战术字段可能含"/", 取第一段做主战术
+            for part in str(tc).split("/"):
+                tactic_sev[part.strip()][f["severity"]] += 1
+
+        # 3) 告警时间桶(5分钟)
+        buckets = defaultdict(lambda: Counter())
+        for f in fs:
+            try:
+                b = int(float(f.get("time", 0)) // 300) * 300
+                buckets[b][f["severity"]] += 1
+            except Exception:
+                pass
+
+        # 4) 协议/端口分布(流量)
+        proto_ct = Counter()
+        port_ct = Counter()
+        with state.table.lock:
+            for fl in state.table.flows.values():
+                proto_ct[fl["proto"]] += 1
+                rp = fl.get("remote_port") or fl["dst_port"]
+                if rp:
+                    port_ct[int(rp)] += 1
+
+        # 5) 攻击链甘特(链id/阶段/时间跨度/置信度)
+        chains = []
+        for c in state.attack_chains():
+            nodes = c.get("nodes") or c.get("findings") or []
+            times = [n.get("time") for n in nodes if n.get("time")]
+            chains.append({
+                "id": c.get("id", ""),
+                "title": c.get("title", ""),
+                "score": c.get("score", 0),
+                "confidence": c.get("confidence", 0),
+                "stages": c.get("stages", []),
+                "start": min(times) if times else 0,
+                "end": max(times) if times else 0,
+                "count": len(nodes),
+            })
+
+        return _json({
+            "severity_source": {k: dict(v) for k, v in matrix.items()},
+            "tactic_matrix": {k: dict(v) for k, v in tactic_sev.items()},
+            "alert_buckets": [{"t": t, **dict(v)} for t, v in sorted(buckets.items())],
+            "protocols": [{"name": k, "value": v} for k, v in proto_ct.most_common(12)],
+            "ports": [{"name": str(k), "value": v} for k, v in port_ct.most_common(12)],
+            "chains": chains,
+        })
 
     # ------------------------------------------------ IOC 管理
     @app.route("/api/iocs", methods=["GET"])
@@ -463,7 +583,11 @@ def create_app(state):
     # ------------------------------------------------ 一键处置
     @app.route("/api/respond/actions")
     def api_actions_list():
-        return _json({"actions": list_actions()})
+        return _json({"actions": list_actions(), "elevation": elevation_status()})
+
+    @app.route("/api/respond/elevation")
+    def api_elevation():
+        return _json(elevation_status())
 
     @app.route("/api/respond/execute", methods=["POST"])
     def api_respond_execute():
@@ -480,13 +604,38 @@ def create_app(state):
         # 跨站/Rebinding 防护已由 before_request 统一守卫(精确Host+Origin校验)
         if not body.get("confirm"):
             return _json({"ok": False, "output": "缺少确认标记(confirm=true)"}, 400)
+        invalid = validate_action(action, params)
+        if invalid:
+            return _json({"ok": False, "output": invalid}, 400)
         if state.demo:
             # 演示模式下告警是模拟数据, 禁止对真实系统执行处置(如误杀真实进程)
             result = {"ok": False,
                       "output": "演示模式使用模拟数据, 已拒绝执行真实处置"}
             audit_action(action, params, False, result["output"])
             return _json(result)
-        result = execute_action(action, params)
+        if body.get("force_system"):
+            # 手动强制: 跳过管理员尝试, 直接 SYSTEM提权 → 夺权 → 降级
+            cmd = system_command(action, params)
+            if not cmd:
+                result = {"ok": False, "output": "该动作不支持SYSTEM提权"}
+            else:
+                result = system_retry_with_ownership(
+                    action, params, lambda p: system_command(action, p))
+                if result.get("ok"):
+                    result["elevated"] = True
+                elif not result.get("disabled"):
+                    result["ok"] = False  # 保持失败供前端显示
+                # 仍失败则降级禁用
+                if not result.get("ok"):
+                    from .execute import _disable_fallback
+                    fb = _disable_fallback(action, params)
+                    if fb and fb.get("ok"):
+                        result = {"ok": True, "degraded": True, "disabled": True,
+                                  "output": "SYSTEM/夺权失败, 已降级禁用: " + fb.get("output", "")}
+                audit_action(action + "_system", params, result.get("ok"),
+                             result.get("output", ""))
+        else:
+            result = execute_action(action, params)
         # 处置后自动刷新取证数据(后台)
         if result.get("ok"):
             state.collect_system_async()
@@ -533,11 +682,31 @@ def create_app(state):
         body = request.get_json(silent=True)
         if not isinstance(body, dict):
             return _json({"error": "请求格式错误"}, 400)
+        if state.incident_mode:
+            return _json({"error": "应急模式强制离线, 禁止任何外发情报查询"}, 403)
         t = str(body.get("type") or "ip").lower()
         t = {"ip": "ips", "domain": "domains", "hash": "file_hashes",
              "process": "process_names"}.get(t, t)
         v = str(body.get("value") or "")[:512]
-        return _json(lookup(t, v, state.config))
+        if t not in ("ips", "domains", "file_hashes", "process_names"):
+            return _json({"error": "不支持的IOC类型"}, 400)
+        # 显式请求免认证provider时, 用它覆盖配置(仅本次请求, 不改全局配置)
+        cfg = state.config
+        req_provider = str(body.get("provider") or "")[:32]
+        if req_provider in ("ip-api", "ipinfo", "otx_free", "shodan_free"):
+            class _OverrideCfg:
+                def __init__(self, base, provider):
+                    self._base = base
+                    self._provider = provider
+                def get(self, key, default=None):
+                    if key == "intel":
+                        ic = dict(self._base.get("intel", {}) or {})
+                        ic["online_lookup"] = True  # 用户本次显式同意
+                        ic["provider"] = self._provider
+                        return ic
+                    return self._base.get(key, default)
+            cfg = _OverrideCfg(state.config, req_provider)
+        return _json(lookup(t, v, cfg))
 
     # ------------------------------------------------ 报告
     @app.route("/api/report")

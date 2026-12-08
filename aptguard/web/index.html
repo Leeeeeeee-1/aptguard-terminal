@@ -62,6 +62,20 @@
         </div>
         <div class="panel-title">流量时间线（近2小时 · 每分钟报文采样）</div>
         <div id="histChart" class="chart-sm"></div>
+        <div class="viz-grid" style="margin-top:12px">
+          <div class="viz-card">
+            <h3>告警态势趋势 <span class="muted">按严重度的告警时间分布</span></h3>
+            <div id="alertTrendChart" class="chart-sm"></div>
+          </div>
+          <div class="viz-card">
+            <h3>协议分布 <span class="muted">会话数占比(异常端口一眼可见)</span></h3>
+            <div id="protoChart" class="chart-sm"></div>
+          </div>
+          <div class="viz-card">
+            <h3>高危端口 Top10 <span class="muted">非常用端口需重点关注</span></h3>
+            <div id="portChart" class="chart-sm"></div>
+          </div>
+        </div>
       </section>
 
       <section id="tab-flows" class="page">
@@ -70,6 +84,8 @@
           <select id="flowProto"><option value="">全部协议</option><option>TCP</option><option>UDP</option><option>ICMP</option></select>
           <select id="flowTag"><option value="">全部标签</option><option value="IOC">IOC命中</option><option value="心跳">C2心跳</option><option value="横向相关">横向相关</option><option value="外传嫌疑">外传嫌疑</option></select>
           <span class="muted" id="flowCount"></span>
+          <button id="flowPrev" class="btn" type="button">上一页</button>
+          <button id="flowNext" class="btn" type="button">下一页</button>
         </div>
         <div class="tablewrap"><table id="flowTable">
           <thead><tr><th>协议</th><th>来源</th><th>目的</th><th>服务</th><th>域名</th><th>进程</th><th>流量</th><th>报文</th><th>标签</th></tr></thead>
@@ -79,7 +95,7 @@
 
       <section id="tab-dns" class="page">
         <div class="tablewrap"><table id="dnsTable">
-          <thead><tr><th>域名</th><th>请求</th><th>NXDOMAIN</th><th>类型</th><th>最长标签</th><th>熵</th><th>解析IP</th><th>特征</th></tr></thead>
+          <thead><tr><th>域名</th><th>解析归属</th><th>请求</th><th>NXDOMAIN</th><th>类型</th><th>最长标签</th><th>熵</th><th>解析IP</th><th>特征</th></tr></thead>
           <tbody></tbody></table></div>
       </section>
 
@@ -109,10 +125,30 @@
           <span class="muted">把网络/DNS/系统告警按时间窗与共享实体串成攻击链, 多阶段+情报命中=高置信入侵事件</span>
           <button id="btnRefreshChains" class="btn">⟳ 重新关联</button>
         </div>
+        <div class="viz-grid">
+          <div class="viz-card">
+            <h3>攻击链阶段矩阵 <span class="muted">链 × 战术阶段(颜色=告警数)</span></h3>
+            <div id="chainHeatmap" class="chart-md"></div>
+          </div>
+          <div class="viz-card">
+            <h3>攻击链置信度分布 <span class="muted">按阶段数加权评分</span></h3>
+            <div id="chainGauge" class="chart-md"></div>
+          </div>
+        </div>
         <div id="chainView"></div>
       </section>
 
       <section id="tab-attack" class="page">
+        <div class="viz-grid">
+          <div class="viz-card wide">
+            <h3>ATT&amp;CK 战术热力矩阵 <span class="muted">战术 × 严重度</span></h3>
+            <div id="attackHeatmap" class="chart-md"></div>
+          </div>
+          <div class="viz-card">
+            <h3>告警严重度 × 来源 <span class="muted">流量/取证占比</span></h3>
+            <div id="severitySourceChart" class="chart-md"></div>
+          </div>
+        </div>
         <div class="tablewrap"><table id="attackTable">
           <thead><tr><th>技术ID</th><th>技术名称</th><th>战术</th><th>命中次数</th><th>相关告警</th></tr></thead>
           <tbody></tbody></table></div>

@@ -38,7 +38,8 @@
     "icmp_tunnel_bytes": 1048576,
     "exfil_updown_ratio": 5.0,
     "exfil_updown_min_bytes": 20971520,
-    "top_nodes": 300
+    "top_nodes": 300,
+    "foreign_domain_min_weight": 45
   },
   "collect": {
     "logon_max_events": 250,
@@ -56,7 +57,15 @@
     "qq.com",
     "360.cn"
   ],
-  "beacon_port_blacklist": [53, 123, 137, 138, 1900, 5353, 5355],
+  "beacon_port_blacklist": [
+    53,
+    123,
+    137,
+    138,
+    1900,
+    5353,
+    5355
+  ],
   "intel": {
     "builtin_enrich": true,
     "online_lookup": false,

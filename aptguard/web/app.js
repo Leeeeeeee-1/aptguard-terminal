@@ -15,7 +15,7 @@ let state = {
   tab: "topo", overview: null, topo: null, findings: [], attack: [], chains: [], iocMeta: null,
   sevFilter: "", intelSites: null, detailNode: null,
   topoChart: null, histChart: null, familyOpen: {},
-  topoSig: null, detailToken: 0, sysPollTimer: null,
+  topoSig: null, detailToken: 0, sysPollTimer: null, flowsPage: 0,
 };
 
 /* ---------------- 基础工具 ---------------- */
@@ -64,24 +64,38 @@ async function api(path, opts) {
       opts.headers = Object.assign({"Content-Type": "application/json"}, opts.headers || {});
     }
   }
-  const r = await fetch(path, opts);
-  if (!r.ok) throw new Error(path + " -> " + r.status);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), opts.timeout || 20000);
+  if (opts.signal) opts.signal.addEventListener("abort", () => controller.abort(), {once: true});
+  opts.signal = controller.signal;
+  let r;
+  try {
+    r = await fetch(path, opts);
+  } finally {
+    clearTimeout(timer);
+  }
   const ct = r.headers.get("content-type") || "";
-  return ct.includes("json") ? r.json() : r.text();
+  const body = ct.includes("json") ? await r.json() : await r.text();
+  if (!r.ok) {
+    const detail = body && (body.error || body.msg || body.output);
+    throw new Error(detail ? String(detail) : path + " -> " + r.status);
+  }
+  return body;
 }
 function copyText(text) {
-  navigator.clipboard.writeText(text).then(() => toast("已复制"))
-    .catch(() => {
-      const ta = document.createElement("textarea");
-      ta.value = text; document.body.appendChild(ta);
-      ta.select(); document.execCommand("copy"); ta.remove(); toast("已复制");
-    });
+  const fallback = () => {
+    const ta = document.createElement("textarea");
+    ta.value = text; document.body.appendChild(ta);
+    ta.select(); document.execCommand("copy"); ta.remove(); toast("已复制");
+  };
+  if (!navigator.clipboard || !navigator.clipboard.writeText) { fallback(); return; }
+  navigator.clipboard.writeText(text).then(() => toast("已复制")).catch(fallback);
 }
 
 /* ---------------- 情报跳转 ---------------- */
 async function loadIntelSites() {
   if (state.intelSites) return;
-  try { state.intelSites = await api("/api/intel/sites"); } catch (e) { state.intelSites = {}; }
+  try { state.intelSites = await api("/api/intel/sites"); } catch (e) { state.intelSites = null; }
 }
 function intelRow(intel) {
   if (!state.intelSites) loadIntelSites();
@@ -98,7 +112,10 @@ function intelRow(intel) {
       sites.map(s => '<a href="' + esc(s.url.replace("{v}", encodeURIComponent(v))) +
         '" target="_blank" rel="noopener">' + esc(s.name) + "</a>").join("") +
       ' <a href="#" class="intel-lookup" data-type="' + esc(type) + '" data-value="' + esc(v) +
-      '" style="color:#7ee787">在线查询</a>');
+      '" style="color:#7ee787">跳转情报站</a>' +
+      // IP可显式一键核实国家归属(免认证ip-api, 仅本次请求, 不改全局配置)
+      (type === "ip" ? ' <a href="#" class="intel-free" data-type="ip" data-value="' + esc(v) +
+        '" style="color:#fbbf24">🌐核实归属</a>' : ""));
   };
   add("ip", intel.ips);
   add("domain", intel.domains);
@@ -116,6 +133,43 @@ function actBtn(action, params, label, desc, red) {
 }
 document.addEventListener("click", e => {
   // 家族徽章(事件委托, 避免inline JS上下文的转义问题)
+  // 通俗研判: 点击"为什么"展示大白话解读
+    const why = e.target.closest("[data-why]");
+    if (why) {
+      let ex = {};
+      try { ex = JSON.parse(why.dataset.why || "{}"); } catch (err) {}
+      // 溯源研判(谁创建/用途/联网目标/关联性)
+      let lin = {};
+      try { lin = JSON.parse(why.dataset.lineage || "{}"); } catch (err) {}
+      const LVL = {critical:"高度可疑", high:"可疑", medium:"需留意", low:"低风险",
+                   known_good:"看起来正常", none:"空"};
+      let lineageHtml = "";
+      if (lin && lin.creator) {
+        const netRows = (lin.network || []).map(n =>
+          '<div style="margin:3px 0">• <b>' + esc(n.domain) + '</b> → ' + esc(n.ips.join(',') || '未解析') +
+          ' <span style="color:' + (n.ioc?'#ff4d5e':n.region==='境外'?'#ff9f43':'#7ee787') + '">' +
+          esc(n.note) + '</span></div>').join("");
+        lineageHtml =
+          '<div class="m-desc" style="background:#0d1a2e"><b>👤 谁创建的:</b> ' + esc(lin.creator) +
+          (lin.creator_warn ? ' <span style="color:#ff8c96">' + esc(lin.creator_warn) + '</span>' : '') + '</div>' +
+          '<div class="m-desc"><b>🎯 用途:</b> ' + esc((lin.purpose||[]).join('、')) + '</div>' +
+          (netRows ? '<div class="m-desc"><b>🌐 会访问:</b>' + netRows + '</div>' : '') +
+          ((lin.correlation||[]).length ? '<div class="m-desc"><b>🔗 关联线索:</b> ' +
+            esc((lin.correlation||[]).join('；')) + '</div>' : '') +
+          (lin.summary ? '<div class="m-desc"><b>📋 一句话总结:</b> ' + esc(lin.summary) + '</div>' : '');
+      }
+      showModal("这项到底有没有风险?",
+        '<div style="margin-bottom:8px"><span class="tag-e ' + esc(ex.level||'none') +
+        '" style="background:' + (ex.level==='critical'?'#ff4d5e':ex.level==='high'?'#ff9f43':
+          ex.level==='known_good'?'#4ade80':'#4ea8ff') + '">' + esc(LVL[ex.level]||"需留意") + '</span></div>' +
+        '<div class="m-body">' + esc(ex.plain||"") + '</div>' +
+        '<div class="m-desc"><b>要不要处理:</b> ' + esc(ex.action_hint||"") + '</div>' + lineageHtml +
+        (ex.self_check ? '<div class="m-desc"><b>你自己先确认一下:</b> ' + esc(ex.self_check) + '</div>' : '') +
+        (ex.impact ? '<div class="m-desc"><b>处理/不处理的后果:</b> ' + esc(ex.impact) + '</div>' : '') +
+        '<p style="color:#7f95ad;font-size:12px;margin-top:10px">提示: 以上是根据本机日志和流量的关联研判, "境外"不等于"恶意"; 拿不准时先不处置, 把报告发给懂技术的人看。</p>',
+        "知道了");
+      return;
+    }
   const fam = e.target.closest("[data-family]");
   if (fam) { showFamily(fam.dataset.family); return; }
   const lk = e.target.closest(".intel-lookup");
@@ -137,6 +191,30 @@ document.addEventListener("click", e => {
           toast((r.cached ? "[缓存] " : "") + sum, d.malicious === 0);
         } else { toast(r.error || "无情报结果", false); }
       }).catch(err => toast("查询失败: " + err, false));
+    return;
+  }
+  const free = e.target.closest(".intel-free");
+  if (free) {
+    e.preventDefault();
+    const value = free.dataset.value;
+    toast("正在查询IP归属(将向公共IP库发送该IP)…");
+    api("/api/intel/lookup", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({type: "ip", value, provider: "ip-api"}),
+      timeout: 45000,
+    }).then(r => {
+      if (r.blocked) { toast("已拦截(内网IP不外发): " + r.error, false); return; }
+      if (r.data) {
+        const d = r.data;
+        showModal("IP归属核实(公开情报)",
+          '<div class="m-body">IP: <b>' + esc(value) + '</b></div>' +
+          '<div class="m-desc"><b>国家/地区:</b> ' + esc(d.country||"未知") +
+          ' (' + esc(d.country_code||"-") + ')<br><b>ISP:</b> ' + esc(d.isp||"-") +
+          '<br><b>ASN:</b> ' + esc(d.asn||"-") + '<br><b>城市:</b> ' + esc((d.region||"")+" "+(d.city||"")) +
+          '</div><div class="m-desc" style="color:#fbbf24">' + esc(d.note||"境外≠恶意") +
+          '</div><div class="m-desc muted">数据来源: ' + esc(d.source||"") + '</div>', "知道了");
+      } else { toast(r.error || "无结果", false); }
+    }).catch(err => toast("查询失败: " + err, false));
     return;
   }
   const el = e.target.closest("[data-action]");
@@ -162,20 +240,35 @@ function confirmExecute(action, params, desc) {
   };
   const rows = Object.entries(params || {}).map(([k, v]) =>
     "<tr><td style='color:#8ba0bc;width:80px'>" + esc(k) + "</td><td>" + esc(String(v)) + "</td></tr>").join("");
+  const elev = (state.overview && state.overview.elevation) || {};
+  const SYS_ACTIONS = ["del_reg_value", "del_ifeo", "lsa_remove_package", "restore_winlogon",
+    "task_delete", "service_delete", "quarantine_file", "remove_startup_file",
+    "wmi_remove_consumer", "wmi_remove_filter", "wmi_remove_bindings"];
+  const canSys = SYS_ACTIONS.includes(action);
+  const elevNote = elev.is_admin
+    ? '<div style="color:#7ee787;font-size:12px;margin-top:8px">✔ 管理员权限; 处置链: 删除 → SYSTEM提权 → 夺权 → 降级禁用(均保留证据)</div>'
+    : '<div style="color:#ff8c96;font-size:12px;margin-top:8px">⚠ 非管理员, SYSTEM提权不可用; 请以管理员运行 run.bat</div>';
+  const sysOpt = canSys
+    ? '<label style="display:block;margin-top:10px;color:#fbbf24;font-size:12px">' +
+      '<input type="checkbox" id="forceSystem" style="vertical-align:-1px"> ' +
+      '直接以 SYSTEM 权限执行(管理员也删不掉的顽固项)</label>' : "";
   showModal("确认一键处置",
     '<div class="m-body">即将执行: <b style="color:var(--accent)">' + esc(meta[action] || action) + "</b>" +
     (desc ? '<div class="m-desc">' + esc(desc) + "</div>" : "") +
     (rows ? '<table>' + rows + "</table>" : "") +
-    '<p style="margin:10px 0 0;color:var(--warn)">请确认目标条目为恶意/非业务功能。操作会写入处置日志; 若删除失败会自动降级禁用(保留证据)。</p>');
+    elevNote + sysOpt +
+    '<p style="margin:10px 0 0;color:var(--warn)">请确认目标条目为恶意/非业务功能。操作会写入处置日志; 删除失败会自动降级禁用(保留证据)。</p>');
   $("#modalOk").onclick = async () => {
+    const forceSys = canSys && $("#forceSystem") && $("#forceSystem").checked;
     hideModal();
     try {
       const r = await api("/api/respond/execute", {
         method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({action, params, confirm: true,
+        body: JSON.stringify({action, params, confirm: true, force_system: forceSys,
                               token: state.overview && state.overview.csrf_token}),
+        timeout: 90000,
       });
-      toast((r.ok ? "✔ 处置成功: " : "✘ 处置失败: ") + r.output, r.ok);
+      toast((r.ok ? "✔ 处置成功" + (r.elevated ? "(SYSTEM)" : r.degraded ? "(降级禁用)" : "") + ": " : "✘ 处置失败: ") + r.output, r.ok);
       if (state.tab === "system") setTimeout(renderSystem, 1200);
       if (state.tab === "alerts") setTimeout(renderFindings, 1200);
       if (state.tab === "respond") setTimeout(renderActionLog, 800);
@@ -187,6 +280,7 @@ function showModal(title, bodyHtml, okLabel) {
   $("#modalTitle").textContent = title;
   $("#modalBody").innerHTML = '<div class="m-body">' + bodyHtml + "</div>";
   $("#modalOk").textContent = okLabel || "确认执行";
+  $("#modalOk").className = (okLabel === "知道了") ? "btn primary" : "btn danger";
   $("#modalBack").classList.remove("hidden");
 }
 function hideModal() { $("#modalBack").classList.add("hidden"); }
@@ -201,11 +295,16 @@ function switchTab(name) {
   $$(".page").forEach(p => p.classList.toggle("active", p.id === "tab-" + name));
   $("#pageTitle").textContent = PAGE_TITLES[name] || name;
   const renderers = {
-    topo: renderTopo, flows: renderFlows, dns: renderDns, alerts: renderFindings,
-    system: renderSystem, chains: renderChains, attack: renderAttack, family: renderFamilies,
+    topo: async () => { await renderTopo(); await renderOverviewViz(); },
+    flows: renderFlows, dns: renderDns, alerts: renderFindings,
+    system: renderSystem,
+    chains: async () => { await renderChains(); await renderChainViz(); },
+    attack: async () => { await renderAttack(); await renderAttackViz(); },
+    family: renderFamilies,
     iocs: renderIocs, respond: renderRespond,
   };
   if (renderers[name]) renderers[name]();
+  window.dispatchEvent(new Event("resize"));  // 新页签图表尺寸同步
 }
 function showFamily(fid) {
   $("#familySearch").value = fid;  // 先设筛选, 再切页(switchTab内会渲染一次)
@@ -273,6 +372,7 @@ function renderStatCards() {
 async function refreshFindingsBadge() {
   api("/api/findings").then(d => {
     state.findings = d.rows;
+    state.attack = d.attack;
     const badge = $("#alertBadge");
     badge.textContent = d.rows.length;
     badge.classList.toggle("hidden", !d.rows.length);
@@ -282,17 +382,21 @@ async function refreshFindingsBadge() {
 }
 
 $("#btnStart").onclick = async () => {
-  const r = await api("/api/capture/start", {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({iface: $("#ifaceSel").value || null}),
-  });
-  toast(r.ok ? "抓包已启动" : "启动失败: " + r.msg, r.ok);
-  refreshOverview();
+  try {
+    const r = await api("/api/capture/start", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({iface: $("#ifaceSel").value || null}),
+    });
+    toast(r.ok ? "抓包已启动" : "启动失败: " + r.msg, r.ok);
+    refreshOverview();
+  } catch (err) { toast("抓包启动失败: " + err.message, false); }
 };
 $("#btnStop").onclick = async () => {
-  await api("/api/capture/stop", {method: "POST"});
-  toast("抓包已停止");
-  refreshOverview();
+  try {
+    await api("/api/capture/stop", {method: "POST"});
+    toast("抓包已停止");
+    refreshOverview();
+  } catch (err) { toast("抓包停止失败: " + err.message, false); }
 };
 $("#pcapFile").onchange = async e => {
   const fh = e.target.files[0];
@@ -308,9 +412,12 @@ $("#pcapFile").onchange = async e => {
   refreshOverview();
 };
 $("#btnCollect").onclick = async () => {
-  const r = await api("/api/system/refresh", {method: "POST"});
-  toast(r.ok ? "取证采集已启动(约10-60秒)…" : r.msg, r.ok);
-  refreshOverview();
+  try {
+    const r = await api("/api/system/refresh", {method: "POST"});
+    toast(r.ok ? "取证采集已启动(约10-60秒)…" : r.msg, r.ok);
+    if (r.ok) await startSystemPolling();
+    refreshOverview();
+  } catch (err) { toast("取证采集启动失败: " + err.message, false); }
 };
 $("#btnReport").onclick = () => window.open("/api/report", "_blank");
 async function loadIfaces() {
@@ -343,10 +450,8 @@ async function renderTopo() {
   try {
     const topo = await api("/api/topology");
     // 数据签名不变时不重绘, 避免打断用户的拖拽/缩放/筛选交互
-    const sig = topo.nodes.length + ":" + topo.links.length + ":" +
-      topo.nodes.reduce((a, n) => a + (n.bytes || 0), 0) + ":" +
-      topo.nodes.filter(n => n.alert).length + ":" +
-      topo.links.filter(l => l.alert).length;
+    const sig = topo.nodes.map(n => n.id + ":" + (n.alert ? 1 : 0)).sort().join("|") +
+      ":" + topo.links.map(l => l.source + ">" + l.target + ":" + (l.alert ? 1 : 0)).sort().join("|");
     if (sig !== state.topoSig) {
       state.topo = topo;
       state.topoSig = sig;
@@ -496,27 +601,40 @@ async function renderFlows() {
   const q = $("#flowSearch").value.trim();
   const proto = $("#flowProto").value;
   const tag = $("#flowTag").value;
-  const url = "/api/flows?limit=1200&q=" + encodeURIComponent(q) +
+  const page = state.flowsPage || 0;
+  const limit = 300;
+  const url = "/api/flows?limit=" + limit + "&offset=" + (page * limit) +
+    "&q=" + encodeURIComponent(q) +
     (proto ? "&proto=" + proto : "") + (tag ? "&tag=" + encodeURIComponent(tag) : "");
   try {
     const d = await api(url);
     state.flows = d.rows;
-    $("#flowCount").textContent = "共 " + d.total + " 条(按流量排序, 最多显示1200)";
+    $("#flowCount").textContent = "共 " + d.total + " 条 · 本页 " + d.rows.length +
+      " 条(第" + (page + 1) + "页)";
     const tb = $("#flowTable tbody");
     tb.innerHTML = d.rows.map((r, i) =>
-      "<tr data-i=\"" + i + "\"><td>" + esc(r.proto) + "</td><td>" + esc(r.src_ip + ":" + r.src_port) +
+      "<tr data-key=\"" + esc(r.key) + "\"><td>" + esc(r.proto) + "</td><td>" + esc(r.src_ip + ":" + r.src_port) +
       "</td><td><b>" + esc(r.dst_ip + ":" + r.dst_port) + "</b></td><td class='muted'>" + esc(r.service || "") +
       "</td><td class='muted'>" + esc(r.hostname || "") + "</td><td>" + esc(r.process || "") +
       "</td><td>" + esc(r.bytes_h) + "</td><td>" + r.packets + "</td><td>" + tagsHtml(r) + "</td></tr>"
     ).join("");
-    $$("tr[data-i]", tb).forEach(tr => tr.onclick = () => showFlowDetail(state.flows[+tr.dataset.i]));
   } catch (e) {}
+}
+function flowPage(delta) {
+  state.flowsPage = Math.max(0, (state.flowsPage || 0) + delta);
+  renderFlows();
 }
 function tagsHtml(r) {
   return (r.tags || []).map(t =>
     '<span class="tag ' + (t === "IOC" ? "ioc" : t === "心跳" ? "beacon" : t === "横向相关" ? "lat" : "exfil") +
     '">' + esc(t) + "</span>").join("");
 }
+$("#flowTable").addEventListener("click", e => {
+  const tr = e.target.closest("tr[data-key]");
+  if (!tr) return;
+  const row = (state.flows || []).find(r => r.key === tr.dataset.key);
+  if (row) showFlowDetail(row);
+});
 async function showFlowDetail(r) {
   await loadIntelSites();  // 确保首次点击也有情报跳转链接
   $("#flowDetail").innerHTML =
@@ -533,22 +651,31 @@ async function showFlowDetail(r) {
     "</div>";
 }
 let flowTimer = null;
-$("#flowSearch").oninput = () => { clearTimeout(flowTimer); flowTimer = setTimeout(renderFlows, 400); };
-$("#flowProto").onchange = renderFlows;
-$("#flowTag").onchange = renderFlows;
+$("#flowSearch").oninput = () => { state.flowsPage = 0; clearTimeout(flowTimer); flowTimer = setTimeout(renderFlows, 400); };
+$("#flowProto").onchange = () => { state.flowsPage = 0; renderFlows(); };
+$("#flowTag").onchange = () => { state.flowsPage = 0; renderFlows(); };
+
+$("#flowPrev").onclick = () => flowPage(-1);
+$("#flowNext").onclick = () => flowPage(1);
 
 /* ---------------- DNS ---------------- */
 async function renderDns() {
   try {
     const d = await api("/api/dns");
     const tb = $("#dnsTable tbody");
-    tb.innerHTML = d.rows.map(r =>
-      "<tr><td>" + esc(r.name) + "</td><td>" + r.count + "</td><td>" +
+    const geoLabel = {foreign:"境外", cn:"境内", mixed:"混合", foreign_benign:"境外(常见服务)", unknown:"未知", unresolved:"未解析"};
+    const geoColor = {foreign:"#ff9f43", cn:"#4ade80", mixed:"#fbbf24", foreign_benign:"#8ba0bc", unknown:"#6b7a90", unresolved:"#ff6b9d"};
+    tb.innerHTML = d.rows.map(r => {
+      const g = r.geo || {};
+      const gtag = '<span style="color:' + (geoColor[g.region]||'#8ba0bc') + '" title="' +
+        esc((g.reasons||[]).join('; ')) + '">' + esc(geoLabel[g.region]||'未知') +
+        (g.weight ? ' (' + g.weight + '分)' : '') + '</span>';
+      return "<tr><td>" + esc(r.name) + "</td><td>" + gtag + "</td><td>" + r.count + "</td><td>" +
       (r.nxdomain ? '<span class="flag">' + r.nxdomain + "</span>" : "0") + "</td><td>" +
       esc(Object.keys(r.types).join(",")) + "</td><td>" + r.max_label_len + "</td><td>" +
       r.max_entropy + "</td><td class='muted'>" + esc((r.ips || []).join(", ")) +
-      '</td><td>' + (r.flags || []).map(f => '<span class="flag">' + esc(f) + "</span>").join(" ") + "</td></tr>"
-    ).join("");
+      '</td><td>' + (r.flags || []).map(f => '<span class="flag">' + esc(f) + "</span>").join(" ") + "</td></tr>";
+    }).join("");
   } catch (e) {}
 }
 
@@ -592,6 +719,9 @@ function paintFindings() {
       esc(h.name) + (h.score ? ' <span class="muted">(' + esc(h.score) + ')</span>' : '') +
       "</span>").join("") +
     '<span class="src">' + (f.source === "system" ? "系统取证" : "流量分析") + " · " + fmtTs(f.time) + "</span></div>" +
+    (f.explain ? '<div class="explain-box"><div class="row"><b>大白话:</b> ' + esc(f.explain.plain) + "</div>" +
+      '<div class="row"><b>要不要管:</b> ' + esc(f.explain.action_hint) +
+      ' <span class="muted">(' + esc(f.explain.source_cn || "") + ')</span></div></div>' : "") +
     (f.description ? '<div class="desc">' + esc(f.description) + "</div>" : "") +
     (f.evidence && f.evidence.length ? "<ul>" + f.evidence.slice(0, 8).map(e => "<li>" + esc(e) + "</li>").join("") + "</ul>" : "") +
     ((f.intel && f.intel.enrichment && f.intel.enrichment.length) ?
@@ -644,11 +774,24 @@ async function renderSystem() {
     const kv = (k, v, flag, ops) =>
       '<div class="kv"><span class="k">' + esc(k) + '</span><span class="v ' + (flag ? "flag" : "") + '">' +
       esc(v == null ? "" : v) + "</span>" + (ops ? '<span class="ops">' + ops + "</span>" : "") + "</div>";
+    // 通俗研判按钮: 点击展示"大白话解读"
+    const whyBtn = (item) => item && item.explain
+      ? '<button class="btn-why" data-why="' + esc(JSON.stringify(item.explain)) +
+        '" data-lineage="' + esc(JSON.stringify(item.lineage || {})) + '">🔍 溯源研判</button>' : "";
 
     const sum = arr => (arr || []).reduce((a, b) => a + (b.count || 0), 0);
     const card = (t, v) => '<div class="card"><div class="t">' + esc(t) + '</div><div class="v">' + esc(v) + "</div></div>";
 
-    let html =
+    // 新手指引: 不懂技术也能按步骤判断
+    const guide =
+      '<div class="plain-guide"><h3>🔍 看不懂技术信息? 按这 3 步判断要不要处置</h3>' +
+      '<div class="steps">' +
+      '<div class="step"><b>① 先看颜色</b><br>红色=高度可疑, 橙色=可疑, 蓝色=需留意, 绿色=看起来正常(不要动)。</div>' +
+      '<div class="step"><b>② 点“为什么”</b><br>每一项旁的“为什么”按钮会用大白话解释: 这项是干什么的、为什么可疑、删错了会怎样。</div>' +
+      '<div class="step"><b>③ 不确定就先别删</b><br>先按“误报自检”里的提示确认; 工具对顽固项会自动降级为禁用(保留证据), 不会直接抹掉痕迹。</div>' +
+      '</div></div>';
+
+    let html = guide +
       '<div class="cards">' +
       card("主机", (sys.host || {}).name || "-") +
       card("进程数", (sys.processes || []).length) +
@@ -658,6 +801,8 @@ async function renderSystem() {
       card("登录失败", sum(ev.failed_logons)) +
       "</div>" +
       (sys.note ? '<div class="muted" style="margin:6px 0">' + esc(sys.note) + "</div>" : "") +
+      (state.overview && state.overview.system_error ?
+        '<div class="flag" style="margin:6px 0">采集失败: ' + esc(state.overview.system_error) + "</div>" : "") +
       ((ev.errors || []).length ? '<div class="muted flag" style="margin:6px 0">' + esc(ev.errors.join(" | ")) + "</div>" : "") +
       '<div class="sysgrid">';
 
@@ -677,6 +822,7 @@ async function renderSystem() {
     html += box("注册表自启动 Run/RunOnce", (au.run_keys || []).map(r =>
       kv(r.hive + "\\" + r.name, r.data,
         /temp|appdata|programdata|public|powershell|wscript|cscript|mshta/i.test(r.data || ""),
+        whyBtn(r) +
         actBtn("del_reg_value", {key: r.path, name: r.name}, "删除键值", "删除 " + r.path + " 的 " + r.name, true) +
         actBtn("quarantine_file", {path: r.data}, "隔离文件", "隔离启动项指向文件")
       )).join(""), (au.run_keys || []).length);
@@ -708,12 +854,13 @@ async function renderSystem() {
           actBtn("del_ifeo", {key: i.key}, "删除Debugger", "删除 " + i.key + " 的劫持", true))).join(""),
       (au.service_dlls || []).slice(0, 40).map(s =>
         kv("ServiceDll " + s.key, s.data, /temp|appdata|programdata|public/i.test(s.data || ""),
-          actBtn("service_disable", {name: s.key}, "禁用服务", "停止并禁用 " + s.key, true))).join(""),
+          whyBtn(s) + actBtn("service_disable", {name: s.key}, "禁用服务", "停止并禁用 " + s.key, true))).join(""),
     ].join(""), (au.ifeo || []).length + (au.service_dlls || []).length);
 
     html += box("计划任务", (au.scheduled_tasks || []).slice(0, 100).map(t =>
       kv(t.name, t.action + " [" + t.status + "]",
         /temp|appdata|programdata|public|powershell|wscript|cscript|mshta/i.test(t.action || ""),
+        whyBtn(t) +
         actBtn("task_delete", {name: t.name}, "删除任务", "禁用并删除 " + t.name, true) +
         actBtn("task_disable", {name: t.name}, "仅禁用", "禁用 " + t.name))).join(""),
       (au.scheduled_tasks || []).length);
@@ -740,7 +887,7 @@ async function renderSystem() {
           (l.src_ip !== "本机" ? actBtn("block_ip_in", {ip: l.src_ip}, "封禁来源", "封禁 " + l.src_ip, true) : ""))).join(""),
       (ev.service_installs || []).map(s =>
         kv("服务安装 " + s.name, s.path, true,
-          actBtn("service_delete", {name: s.name}, "删除服务", "删除 " + s.name, true))).join(""),
+          whyBtn(s) + actBtn("service_delete", {name: s.name}, "删除服务", "删除 " + s.name, true))).join(""),
       (ev.new_users || []).map(u =>
         kv("新建账户", u.user + " (" + u.time + ")", u.user.endsWith("$"),
           actBtn("del_user", {name: u.user}, "删除账户", "禁用并删除 " + u.user, true))).join(""),
@@ -769,13 +916,8 @@ async function renderSystem() {
     view.innerHTML = html + "</div>";
   } catch (e) {}
 }
-$("#btnRefreshSys").onclick = async () => {
-  try {
-    const r = await api("/api/system/refresh", {method: "POST"});
-    toast(r.ok ? "取证采集已启动…" : r.msg, r.ok);
-    if (!r.ok) return;  // 采集中/演示模式拒绝时不启动轮询
-  } catch (e) { toast("启动采集失败: " + e, false); return; }
-  if (state.sysPollTimer) clearInterval(state.sysPollTimer);  // 防止连续点击累积定时器
+async function startSystemPolling() {
+  if (state.sysPollTimer) clearInterval(state.sysPollTimer);
   state.sysPollTimer = setInterval(async () => {
     try {
       const o = await api("/api/overview");
@@ -783,15 +925,180 @@ $("#btnRefreshSys").onclick = async () => {
       if (!o.system_running) {
         clearInterval(state.sysPollTimer);
         state.sysPollTimer = null;
+        if (o.system_error) toast("取证采集失败: " + o.system_error, false);
         renderSystem();
       }
     } catch (e) {
-      // 网络抖动: 停止轮询避免无限重试, 用户可再次点击重新采集
       clearInterval(state.sysPollTimer);
       state.sysPollTimer = null;
+      toast("取证状态刷新失败: " + e.message, false);
     }
   }, 3000);
-};
+}
+async function collectAndPoll() {
+  try {
+    const r = await api("/api/system/refresh", {method: "POST"});
+    toast(r.ok ? "取证采集已启动…" : r.msg, r.ok);
+    if (!r.ok) return;
+    startSystemPolling();
+  } catch (e) { toast("启动采集失败: " + e.message, false); }
+}
+$("#btnRefreshSys").onclick = collectAndPoll;
+
+/* ---------------- 可视化增强 ---------------- */
+async function loadVisual(force) {
+  if (!force && state.visual) return state.visual;
+  try { state.visual = await api("/api/visual"); } catch (e) { state.visual = null; }
+  return state.visual;
+}
+function viz(id) { return document.getElementById(id); }
+function ensureChart(id) {
+  if (!state._charts) state._charts = {};
+  if (!state._charts[id] && viz(id)) state._charts[id] = echarts.init(viz(id));
+  return state._charts[id];
+}
+const SEVS = ["critical", "high", "medium", "low"];
+const SEV_HEX = {critical: "#ff4d5e", high: "#ff9f43", medium: "#4ea8ff", low: "#9aa7b8"};
+
+async function renderOverviewViz() {
+  const v = await loadVisual(true);
+  // 告警趋势: 时间桶堆叠柱状图
+  const c1 = ensureChart("alertTrendChart");
+  if (c1) {
+    const rows = v.alert_buckets || [];
+    c1.setOption({
+      backgroundColor: "transparent",
+      grid: {left: 40, right: 12, top: 12, bottom: 22},
+      tooltip: {trigger: "axis"},
+      legend: {show: true, top: 0, textStyle: {color: "#8ba0bc", fontSize: 10},
+               data: SEVS.map(s => SEV_CN[s])},
+      xAxis: {type: "category", data: rows.map(r => fmtTs(r.t).slice(5, 16)),
+              axisLabel: {color: "#7f95ad", fontSize: 10}},
+      yAxis: {type: "value", axisLabel: {color: "#7f95ad", fontSize: 10},
+              splitLine: {lineStyle: {color: "#182640"}}},
+      series: SEVS.map(s => ({name: SEV_CN[s], type: "bar", stack: "a",
+        data: rows.map(r => r[s] || 0), itemStyle: {color: SEV_HEX[s]}})),
+    }, true);
+  }
+  // 协议分布玫瑰图
+  const c2 = ensureChart("protoChart");
+  if (c2) c2.setOption({
+    backgroundColor: "transparent",
+    tooltip: {trigger: "item"},
+    series: [{type: "pie", radius: ["25%", "70%"], roseType: "area",
+      label: {color: "#8ba0bc", fontSize: 10, formatter: "{b}\n{c}"},
+      data: v.protocols || []}],
+  }, true);
+  // 端口分布横向条
+  const c3 = ensureChart("portChart");
+  if (c3) {
+    const ports = (v.ports || []).slice().reverse();
+    c3.setOption({
+      backgroundColor: "transparent",
+      grid: {left: 52, right: 18, top: 8, bottom: 18},
+      tooltip: {trigger: "axis"},
+      xAxis: {type: "value", axisLabel: {color: "#7f95ad", fontSize: 10},
+              splitLine: {lineStyle: {color: "#182640"}}},
+      yAxis: {type: "category", data: ports.map(p => p.name),
+              axisLabel: {color: "#8ba0bc", fontSize: 10}},
+      series: [{type: "bar", data: ports.map(p => p.value),
+                itemStyle: {color: "#38bdf8"}}],
+    }, true);
+  }
+}
+
+async function renderAttackViz() {
+  const v = await loadVisual(true);
+  // ATT&CK 战术 x 严重度 热力图
+  const c1 = ensureChart("attackHeatmap");
+  if (c1) {
+    const tm = v.tactic_matrix || {};
+    const tactics = Object.keys(tm);
+    const data = [];
+    tactics.forEach((t, yi) => SEVS.forEach((s, xi) => data.push([xi, yi, tm[t][s] || 0])));
+    c1.setOption({
+      backgroundColor: "transparent",
+      tooltip: {position: "top", formatter: p =>
+        esc(tactics[p.value[1]]) + " · " + SEV_CN[SEVS[p.value[0]]] + ": <b>" + p.value[2] + "</b>"},
+      grid: {left: 110, right: 18, top: 10, bottom: 26},
+      xAxis: {type: "category", data: SEVS.map(s => SEV_CN[s]), splitArea: {show: true},
+              axisLabel: {color: "#8ba0bc", fontSize: 10}},
+      yAxis: {type: "category", data: tactics, splitArea: {show: true},
+              axisLabel: {color: "#8ba0bc", fontSize: 10}},
+      visualMap: {min: 0, max: Math.max(3, ...data.map(d => d[2])), calculable: true,
+                  orient: "horizontal", left: "center", bottom: 0,
+                  inRange: {color: ["#16233d", "#1e5a8f", "#38bdf8", "#ff9f43", "#ff4d5e"]},
+                  textStyle: {color: "#8ba0bc", fontSize: 10}},
+      series: [{type: "heatmap", data: data, label: {show: true, color: "#fff", fontSize: 10}}],
+    }, true);
+  }
+  // 严重度 x 来源 堆叠条
+  const c2 = ensureChart("severitySourceChart");
+  if (c2) {
+    const ss = v.severity_source || {};
+    c2.setOption({
+      backgroundColor: "transparent",
+      tooltip: {trigger: "axis", axisPointer: {type: "shadow"}},
+      legend: {top: 0, textStyle: {color: "#8ba0bc", fontSize: 10}},
+      grid: {left: 46, right: 12, top: 26, bottom: 20},
+      xAxis: {type: "value", axisLabel: {color: "#7f95ad", fontSize: 10},
+              splitLine: {lineStyle: {color: "#182640"}}},
+      yAxis: {type: "category", data: ["网络流量", "系统取证"],
+              axisLabel: {color: "#8ba0bc", fontSize: 11}},
+      series: SEVS.map(s => ({name: SEV_CN[s], type: "bar", stack: "src",
+        data: [(ss.network || {})[s] || 0, (ss.system || {})[s] || 0],
+        itemStyle: {color: SEV_HEX[s]}})),
+    }, true);
+  }
+}
+
+async function renderChainViz() {
+  const v = await loadVisual(true);
+  const chains = state.chains || (v.chains || []);
+  // 攻击链阶段热力图: 每条链 x 各阶段
+  const c1 = ensureChart("chainHeatmap");
+  if (c1) {
+    const allStages = [];
+    chains.forEach(c => (c.stages || []).forEach(s => { if (!allStages.includes(s)) allStages.push(s); }));
+    const data = [];
+    chains.forEach((c, yi) => (c.stages || []).forEach(s => {
+      data.push([allStages.indexOf(s), yi, (c.findings || []).length]);
+    }));
+    c1.setOption({
+      backgroundColor: "transparent",
+      tooltip: {position: "top", formatter: p =>
+        "攻击链#" + (p.value[1] + 1) + " · " + esc(allStages[p.value[0]]) +
+        " (" + p.value[2] + " 条告警)"},
+      grid: {left: 90, right: 18, top: 10, bottom: 26},
+      xAxis: {type: "category", data: allStages, splitArea: {show: true},
+              axisLabel: {color: "#8ba0bc", fontSize: 10, rotate: allStages.length > 6 ? 25 : 0}},
+      yAxis: {type: "category", data: chains.map((c, i) => "#" + (i + 1)),
+              axisLabel: {color: "#8ba0bc", fontSize: 10}},
+      visualMap: {min: 0, max: Math.max(3, ...data.map(d => d[2])), calculable: true,
+                  orient: "horizontal", left: "center", bottom: 0,
+                  inRange: {color: ["#16233d", "#1e5a8f", "#38bdf8", "#ff9f43"]},
+                  textStyle: {color: "#8ba0bc", fontSize: 10}},
+      series: [{type: "heatmap", data: data, label: {show: true, color: "#fff", fontSize: 10}}],
+    }, true);
+  }
+  // 置信度仪表盘: 最高分链
+  const c2 = ensureChart("chainGauge");
+  if (c2) {
+    const top = chains.slice().sort((a, b) => (b.score || 0) - (a.score || 0))[0];
+    const maxScore = Math.max(100, top ? top.score : 100);
+    c2.setOption({
+      backgroundColor: "transparent",
+      series: [{type: "gauge", min: 0, max: maxScore,
+        progress: {show: true, width: 16},
+        axisLine: {lineStyle: {width: 16, color: [[0.35, "#4ea8ff"], [0.7, "#ff9f43"], [1, "#ff4d5e"]]}},
+        axisLabel: {color: "#7f95ad", fontSize: 10},
+        detail: {valueAnimation: true, formatter: "{value}", color: "#e6edf7", fontSize: 24,
+                 offsetCenter: [0, "70%"]},
+        title: {color: "#8ba0bc", fontSize: 11, offsetCenter: [0, "95%"]},
+        data: [{value: top ? top.score : 0, name: "最高链评分"}]}],
+    }, true);
+  }
+}
 
 /* ---------------- ATT&CK ---------------- */
 async function renderChains() {
@@ -911,12 +1218,17 @@ $("#btnSaveIocs").onclick = async () => {
     process_names: iocLines($("#iocProcs").value, 'process_names'),
     file_hashes: iocLines($("#iocHashes").value, 'file_hashes'),
   };
-  const r = await api("/api/iocs", {
-    method: "POST", headers: {"Content-Type": "application/json"},
-    body: JSON.stringify(body),
-  });
-  $("#iocMsg").textContent = r.ok ? "已保存并生效" : "保存失败";
-  toast($("#iocMsg").textContent, r.ok);
+  try {
+    const r = await api("/api/iocs", {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body),
+    });
+    $("#iocMsg").textContent = r.ok ? "已保存并生效" : "保存失败";
+    toast($("#iocMsg").textContent, r.ok);
+  } catch (err) {
+    $("#iocMsg").textContent = "保存失败";
+    toast("IOC保存失败: " + err.message, false);
+  }
 };
 $("#btnImportIocs").onclick = () => $("#iocFeedFile").click();
 $("#iocFeedFile").onchange = async e => {
@@ -958,7 +1270,7 @@ loadIntelSites();
 refreshOverview();
 refreshFindingsBadge();   // 导航徽章初始加载
 switchTab("topo");
-setInterval(refreshOverview, 5000);
+setInterval(() => { if (document.hidden) return; refreshOverview(); }, 5000);
 setInterval(() => { if (state.tab === "topo" && !document.hidden) renderTopo(); }, 10000);
 setInterval(() => {
   if (document.hidden) return;

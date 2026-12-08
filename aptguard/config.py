@@ -45,6 +45,7 @@ DEFAULT_CONFIG = {
         "dns_tunnel_max_txt": 180,  # 隧道判定: 单个TXT响应长度(载荷外传)
         "dns_tunnel_min_subdoms": 40,  # 短标签隧道: 单基域唯一子域数阈值
         "dns_tunnel_subdom_ratio": 0.6,  # 短标签隧道: 高熵长标签子域占比阈值(降CDN误报)
+        "foreign_domain_min_weight": 45,  # 境外域名风险加权告警阈值(境外≠恶意, 需组合信号)
         "dns_beacon_min_packets": 12,  # DNS心跳: 同一域名最少查询次数
         "dns_beacon_min_duration": 120,  # DNS心跳: 最短持续秒数
         "agg_exfil_bytes": 52428800,    # 低速外传: 跨会话累计出站阈值(50MB)
@@ -74,7 +75,7 @@ DEFAULT_CONFIG = {
     "intel": {
         "builtin_enrich": True,   # 内置轻量情报包内联富化(纯内存O(1), 应急默认开)
         "online_lookup": False,   # 默认关闭: 不向第三方外发任何IOC
-        "provider": "vt",         # vt / otx
+        "provider": "vt",         # vt / otx(需key); 免认证: ip-api / ipinfo / otx_free / shodan_free
         "cache_ttl": 86400,
     },
 }
@@ -285,9 +286,13 @@ class Config(object):
             return self._ioc_meta_index().get(str(value or "").lower())
 
     def save_iocs(self, obj):
-        """保存IOC。接受旧格式与新版对象数组; 非法/超限返回False。"""
+        """保存IOC。保留未展示的过期/截断条目；演示IOC永不写入真实配置。"""
         if not isinstance(obj, dict):
             return False
+        raw = load_json(str(self.iocs_read_path), {}) or {}
+        visible = self._disk_full()
+        visible_markers = {key: {d["value"].lower() for d in visible.get(key) or []}
+                           for key in self.IOC_KEYS}
         clean, total = {}, 0
         for key in self.IOC_KEYS:
             items = obj.get(key) or []
@@ -296,16 +301,42 @@ class Config(object):
             if not isinstance(items, (list, tuple)):
                 return False
             out = []
+            seen = set()
             for item in items:
                 d = self._normalize_ioc(item)
                 if not d:
                     return False
+                if d.get("source") == "demo":
+                    continue  # 演示条目不参与磁盘合并，也不会污染保存结果。
+                value_key = d["value"].lower()
+                if value_key in seen:
+                    continue
+                seen.add(value_key)
                 out.append(d)
                 total += 1
                 if total > self.MAX_IOC_TOTAL or len(out) > self.MAX_IOCS_PER_TYPE:
                     return False
-            clean[key] = out
-        clean["note"] = str(obj.get("note") or DEFAULT_IOCS["note"])[:500]
+            # 页面只展示未过期且未超限的条目；整文件保存时必须保留其余磁盘证据。
+            preserved = []
+            for item in list(raw.get(key) or []):
+                d = self._normalize_ioc(item)
+                if not d:
+                    continue
+                marker = d["value"].lower()
+                if marker in seen:
+                    continue
+                if d.get("source") == "demo":
+                    continue
+                if len(out) >= self.MAX_IOCS_PER_TYPE or total >= self.MAX_IOC_TOTAL:
+                    break
+                if marker in visible_markers[key] or d.get("source") == "demo":
+                    continue
+                preserved.append(d)
+                total += 1
+            clean[key] = out + preserved
+            # 可见条目已包含在 out 中；只补页面未展示的过期/超限条目，
+            # 不能用完整磁盘列表回填，否则用户主动删除的 IOC 会复活。
+        clean["note"] = str(obj.get("note") or raw.get("note") or DEFAULT_IOCS["note"])[:500]
         with self._lock:
             ok = save_json(str(self.iocs_path), clean)
             self._iocs_disk_cache = (None, None)

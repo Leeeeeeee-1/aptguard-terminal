@@ -17,6 +17,8 @@ ROOT = os.path.abspath(SPECPATH)  # spec 位于项目根
 APP_MODULES = [
     "aptguard", "aptguard.analyzer", "aptguard.capture", "aptguard.config",
     "aptguard.correlation", "aptguard.demo_data", "aptguard.dns",
+    "aptguard.elevate", "aptguard.explain", "aptguard.geoip",
+    "aptguard.cn_ipv4_data", "aptguard.lineage",
     "aptguard.execute", "aptguard.family_db", "aptguard.flows",
     "aptguard.intel", "aptguard.intel_feed", "aptguard.intel_lookup",
     "aptguard.ir_intel", "aptguard.report", "aptguard.server", "aptguard.threat",

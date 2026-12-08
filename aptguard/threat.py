@@ -8,7 +8,7 @@ import os
 import re
 
 from .util import (now_ts, fmt_ts, short_hash, parse_command_path,
-                   path_is_suspicious, looks_mimic)
+                   path_is_suspicious, looks_mimic, looks_masquerade)
 from .execute import _valid_ip  # 与运行时执行器共用同一套IP白名单, 杜绝脚本/执行校验漂移
 
 SEV_ORDER = {"critical": 0, "high": 1, "medium": 2, "low": 3}
@@ -48,6 +48,13 @@ ATTACK = {
     "T1505.003": ("Web Shell", "持久化"),
     "T1046": ("网络服务扫描", "发现"),
     "T1087": ("账户发现", "发现"),
+    "T1574.002": ("DLL侧加载(白加黑)", "持久化/防御规避"),
+    "T1496": ("资源劫持(挖矿)", "影响"),
+    "T1550.002": ("Pass-the-Hash(新凭据登录)", "防御规避/横向移动"),
+    "T1055": ("进程注入", "防御规避"),
+    "T1490": ("阻止系统恢复(删卷影)", "影响"),
+    "T1571": ("非标准端口通信", "指挥控制"),
+    "T1021.001": ("远程桌面(RDP)", "横向移动"),
 }
 
 _QUAR_DIR = "%SystemDrive%\\APTGuard_Quarantine"
@@ -118,14 +125,20 @@ def eval_startup_entry(name, data):
 # ======================================================================
 # 系统取证规则引擎
 # ======================================================================
-def analyze_system(system, iocs, config):
+def analyze_system(system, iocs, config, network_findings=None):
     """对 collect_all 产物做威胁研判, 返回 findings 列表(带一键处置动作)"""
     findings = []
+    network_findings = list(network_findings or [])
     if not system or not system.get("supported"):
         return findings
 
     ioc_procs = {str(x).lower() for x in iocs.get("process_names", [])}
     ioc_hashes = {str(x).lower() for x in iocs.get("file_hashes", [])}
+    # 内置高置信度进程名并入IOC匹配(仿冒名/攻击工具), 低置信度线索只做富化
+    if config.get("intel.builtin_enrich", True):
+        from .ir_intel import MAL_PROCS
+        ioc_procs.update(k.lower() for k, m in MAL_PROCS.items()
+                         if int(m.get("confidence", 0)) >= 80)
 
     def add(f):
         f["source"] = "system"
@@ -159,11 +172,14 @@ def analyze_system(system, iocs, config):
                         actions=[_act("quarantine_file", "隔离 %s" % path, path=path)],
                         intel={"process": [p.get("name")]}))
         mimic = looks_mimic(p.get("name") or "")
-        if mimic:
-            add(finding("high", "进程名仿冒系统关键进程",
+        masquerade = looks_masquerade(p.get("name"), path)
+        if mimic or masquerade:
+            add(finding("high" if masquerade else "high", "进程名仿冒/伪装系统关键进程",
                         "T1036",
-                        description="进程名与系统进程高度相似, 常见于免杀/伪装",
-                        evidence=["进程: %s (PID %s) 仿冒: %s 路径: %s" % (p.get("name"), p.get("pid"), mimic, path or "未知")],
+                        description=("进程名恰为系统关键进程但位于非常规目录(直接伪装)" if masquerade
+                                     else "进程名与系统进程高度相似, 常见于免杀/伪装"),
+                        evidence=["进程: %s (PID %s) 仿冒: %s 路径: %s" % (
+                            p.get("name"), p.get("pid"), masquerade or mimic, path or "未知")],
                         recommendation="核对该文件数字签名与真实路径, 立即隔离可疑文件。",
                         actions=[_act("kill_pid", "结束进程(PID %s)" % p.get("pid"), pid=p.get("pid"))] +
                                 ([_act("quarantine_file", "隔离 %s" % path, path=path)] if path else []),
@@ -393,7 +409,10 @@ def analyze_system(system, iocs, config):
     for e in (events.get("proc_create") or []):
         cmdline = e.get("cmdline") or ""
         dl = cmdline.lower()
-        if any(x in dl for x in ("-enc", "frombase64string", "downloadstring", "certutil.*urlcache", "bitsadmin /transfer", "mshta http", "regsvr32 /i:http", "whoami /priv", "vssadmin delete shadows")):
+        if any(x in dl for x in ("-enc", "frombase64string", "downloadstring",
+                                 "certutil -urlcache", "certutil.exe -urlcache",
+                                 "bitsadmin /transfer", "mshta http", "regsvr32 /i:http",
+                                 "whoami /priv", "vssadmin delete shadows")):
             add(finding("high", "进程命令行包含可疑行为", "T1059.001",
                         evidence=["时间: %s" % e.get("time"), "命令: %s" % cmdline[:300]],
                         recommendation="结合父进程排查; 立即终止相关进程树并做内存取证。",
@@ -455,18 +474,25 @@ def analyze_system(system, iocs, config):
     import re as _re
 
     def _findings_from_cmdlines(label, attack_id, severity, desc, rec, patterns, action=None):
-        """从进程命令行/PS脚本块中匹配高信号行为, 相同进程去重。"""
+        """从进程命令行/PS脚本块/实时进程命令行中匹配高信号行为, 相同进程去重。
+        注意: Windows默认不开启4688审核, 因此必须把采集器已拿到的实时
+        processes[].cmdline 一并纳入, 否则该类规则在大多数主机上完全空转。"""
         hits = {}
-        for src, key in (("proc_create", "cmdline"), ("powershell", "text")):
-            for e in (events.get(src) or []):
+        sources = [("proc_create", "cmdline"), ("powershell", "text"),
+                   ("processes", "cmdline")]  # 实时命令行兜底数据源
+        for src, key in sources:
+            for e in ((system.get("processes") or []) if src == "processes"
+                      else (events.get(src) or [])):
                 text = str(e.get(key) or "")
+                if not text:
+                    continue
                 for pat in patterns:
                     if _re.search(pat, text, _re.I):
-                        k = (src, e.get("time", ""), text[:80])
+                        k = (src, str(e.get("time", "")), text[:80])
                         if k not in hits:
                             hits[k] = (text, e)
-                        break
-        for text, e in list(hits.values())[:5]:
+                        break  # 同一条命令只计一次(按命令去重, 不按类别截断)
+        for text, e in list(hits.values())[:8]:
             add(finding(severity, label, attack_id,
                         description=desc,
                         evidence=["时间: %s" % e.get("time", ""),
@@ -498,9 +524,14 @@ def analyze_system(system, iocs, config):
         "防御规避(关闭防护/清除日志)", "T1562.001", "high",
         "命令行包含关闭防火墙/清除事件日志/禁用安全服务特征",
         "立即恢复防护与日志策略, 排查操作者权限来源。",
-        ["netsh.*advfirewall.*set.*state.*off", "wevtutil.*cl[ ]", "auditpol.*/set",
-         "sc.*config.*(defender|security|kaspersky|360).*disabled",
-         "net.*stop.*(defender|security|kaspersky|360)"],
+        ["netsh.*advfirewall.*set.*state.*off", "wevtutil\\s+cl\\b", "auditpol.*/set",
+         "sc\\s+config\\s+\\S*(defender|security|kaspersky|360|edr|av)\\S*\\s+start=\\s*disabled",
+         "net\\s+stop\\s+\\S*(defender|security|kaspersky|360|edr|av)",
+         "Set-NetFirewallProfile.*-Enabled\\s+False",
+         "Set-MpPreference.*-DisableRealtimeMonitoring",
+         "Disable-RealtimeMonitoring|DisableDefender|MpCmdRun.*-RemoveDefinitions",
+         "reg.*add.*(dam|securitycenter).*/.v.*Enable.*/.d.*0",
+         "fsutil.*usn.*delete|wevtutil.*clear-log"],
         None)
 
     # 4) 内网发现: 域/主机/账户枚举
@@ -523,7 +554,9 @@ def analyze_system(system, iocs, config):
         lambda e: _act("kill_pid", "结束可疑进程", pid=e.get("pid")) if e.get("pid") else None)
 
     # 6) WebShell执行: Web服务进程派生cmd/powershell
-    web_parents = ("w3wp.exe", "httpd.exe", "apache.exe", "nginx.exe", "php-cgi.exe")
+    web_parents = ("w3wp.exe", "httpd.exe", "apache.exe", "nginx.exe", "php-cgi.exe",
+                   "php-fpm.exe", "java.exe", "dotnet.exe", "node.exe",
+                   "tomcat", "websphere", "weblogic")
     for e in (events.get("proc_create") or []):
         parent = str(e.get("parent") or "").lower()
         proc = str(e.get("process") or "").lower()
@@ -541,15 +574,35 @@ def analyze_system(system, iocs, config):
     # 7) 时间关联: 账户创建后短时间内被加入管理员组
     new_users = events.get("new_users") or []
     group_adds = events.get("group_adds") or []
+    from .util import fmt_iso
+
+    def _parse_wtime(s):
+        """wevtutil ISO时间(2026-11-29T10:00:00.123456Z)或空格格式转时间戳"""
+        try:
+            import time as _t
+            raw = str(s)[:19].replace(" ", "T")
+            return _t.mktime(_t.strptime(raw, "%Y-%m-%dT%H:%M:%S"))
+        except Exception:
+            return None
+
+    new_soon = set()  # 近1小时内创建且被加管理员组的账户
     for nu in new_users:
         uname = str(nu.get("user") or "").lower()
         for ga in group_adds:
             member = str(ga.get("member") or "").lower()
             grp = str(ga.get("group") or "").lower()
             if uname and uname == member and ("admin" in grp or "管理员" in grp):
+                ct, gt = _parse_wtime(nu.get("time")), _parse_wtime(ga.get("time"))
+                delta = (gt - ct) if (ct is not None and gt is not None) else None
+                # 仅在"创建后1小时内加组"才报"立即加入"; 否则普通组变更已由前面规则覆盖
+                if delta is not None and not (0 <= delta <= 3600):
+                    continue
+                new_soon.add(uname)
                 add(finding("high", "新建账户被立即加入管理员组", "T1098",
-                            description="账户 %s 创建后被加入 %s, 符合权限提升持久化特征" % (
-                                nu.get("user"), ga.get("group")),
+                            description="账户 %s 创建后%s被加入 %s, 符合权限提升持久化特征" % (
+                                nu.get("user"),
+                                ("%d秒内" % int(delta)) if delta is not None else "短时间",
+                                ga.get("group")),
                             evidence=["创建时间: %s" % nu.get("time", ""),
                                       "加组时间: %s" % ga.get("time", ""),
                                       "创建者: %s" % nu.get("by", "")],
@@ -570,6 +623,124 @@ def analyze_system(system, iocs, config):
                         recommendation="禁用并删除该服务, 隔离对应文件, 排查安装来源。",
                         actions=[_act("service_delete", "删除可疑服务", name=svc.get("name"))] if svc.get("name") else [],
                         intel={"process": [svc.get("name")]}))
+
+    # ================= 强化规则: 跨源时序关联 + 家族TTP空白补覆盖 =================
+    # 复用前面定义的 _parse_wtime(wevtutil ISO时间解析)
+
+    # 9) 爆破成功后短时间内RDP登录 = 入侵成功确认(跨源时序)
+    fail_by_ip = {}
+    for fl in failed:
+        ip = str(fl.get("src_ip") or "")
+        if ip and ip != "本机":
+            prev = fail_by_ip.get(ip, 0)
+            fail_by_ip[ip] = max(prev, int(fl.get("count") or 0))
+    for r in rdp:
+        ip = str(r.get("src_ip") or "")
+        if not fail_by_ip.get(ip, 0) or ip == "本机":
+            continue
+        # 爆破记录是聚合结果(last=最后一次失败), RDP成功应在其后0~1800s内
+        flast = next((x.get("last") for x in failed if x.get("src_ip") == ip), None)
+        t_rdp, t_fail = _parse_wtime(r.get("time")), _parse_wtime(flast)
+        if t_rdp is None or t_fail is None or not (0 <= t_rdp - t_fail <= 1800):
+            continue
+        cnt = fail_by_ip[ip]
+        add(finding("critical" if cnt >= 50 else "high",
+                    "口令爆破后成功RDP登录(入侵成功确认)", "T1110",
+                    description="来源 %s 爆破失败 %d 次后, 在%.0f秒内成功RDP登录" % (
+                        ip, cnt, t_rdp - t_fail),
+                    evidence=["爆破来源: %s (%d次), 最后失败: %s" % (ip, cnt, flast),
+                              "RDP登录: %s 账户 %s 时间 %s" % (r.get("src_ip"), r.get("user"), r.get("time"))],
+                    recommendation="立即封禁该来源IP并检查被登录账户; 该IP极可能已掌握有效凭据。",
+                    commands=["netsh advfirewall firewall add rule name=\"APTDenyIn_%s\" dir=in action=block remoteip=%s" % (ip, ip)],
+                    actions=[_act("block_ip_in", "封禁爆破成功来源 %s" % ip, ip=ip)],
+                    intel={"ips": [ip]}))
+        fail_by_ip.pop(ip, None)  # 同一来源只报一次(清除避免重复)
+
+    # 10) DLL侧加载(白加黑) — APT41/PlugX 家族TTP
+    whites = r"(rundll32|regsvr32|msbuild|installutil|ctfmon|rundll32\.exe|regsvr32\.exe)"
+    dark_dir = r"(appdata|temp|programdata|users\\public|downloads)"
+    def _dll_probe(text):
+        t = str(text or "")
+        return bool(re.search(whites, t, re.I) and re.search(r"\.dll", t, re.I)
+                    and re.search(dark_dir, t, re.I))
+    for e in (events.get("proc_create") or []) + (system.get("processes") or []):
+        if _dll_probe(e.get("cmdline")):
+            add(finding("high", "DLL侧加载(白加黑载荷)", "T1574.002",
+                        description="系统宿主进程从用户可写目录加载DLL, 常见于APT白加黑免杀",
+                        evidence=["时间: %s" % e.get("time", "实时进程"),
+                                  "命令: %s" % str(e.get("cmdline"))[:300]],
+                        recommendation="终止该进程, 核查被加载DLL的签名与来源, 隔离用户可写目录中的载荷。",
+                        actions=([_act("kill_pid", "结束进程", pid=e.get("pid"))] if e.get("pid") else []),
+                        intel={"process": [e.get("name")]}))
+            break
+
+    # 11) 挖矿活动 — XMRig家族TTP (矿池域名/端口+长连接)
+    miner_hits = []
+    dns_rows = system.get("dns_stats") or []  # 采集器暂未提供则跳过域名侧
+    for r in dns_rows:
+        nm = str(r.get("name") or "")
+        if re.search(r"(xmr|monero|miner|stratum|pool\.|moneroocean)", nm, re.I):
+            miner_hits.append("域名 " + nm[:60])
+    for fl in (system.get("connections") or []):
+        rp = int(fl.get("rport") or 0)
+        if rp in (3333, 7777, 14444) and fl.get("name"):
+            miner_hits.append("矿池端口 %d (%s)" % (rp, fl["name"]))
+    if miner_hits:
+        add(finding("high" if len(miner_hits) >= 2 else "medium",
+                    "疑似挖矿活动(矿池域名/端口)", "T1496",
+                    description="命中 %d 个矿池特征, 主机可能被劫持挖矿" % len(miner_hits),
+                    evidence=miner_hits[:8],
+                    recommendation="定位挖矿进程并终止, 封禁矿池地址; 挖矿通常意味着主机已失陷, 建议全面排查。",
+                    actions=[_act("block_ip_out", "封禁矿池IP", ip=str(fl.get("raddr")))
+                             for fl in (system.get("connections") or [])
+                             if int(fl.get("rport") or 0) in (3333, 7777, 14444)][:3]))
+
+    # 12) 防火墙关闭 + 高危网络告警 = 防御规避链
+    fw_off = [f for f in ((system.get("security") or {}).get("firewall") or [])
+              if str(f.get("state", "")).upper() in ("DISABLED", "OFF")]
+    if fw_off and any(f["severity"] in ("high", "critical")
+                      for f in network_findings):
+        add(finding("high", "防火墙关闭伴随高危网络活动", "T1562.001",
+                    description="%d 个防火墙配置已关闭, 且存在高危网络告警" % len(fw_off),
+                    evidence=["关闭的配置: %s" % ", ".join(str(f.get("profile")) for f in fw_off)],
+                    recommendation="立即恢复防火墙, 排查关闭来源与同期外联行为。"))
+
+    # 13) Pass-the-Hash: 4624 type 9 新凭据登录异常
+    sum9 = [s for s in (events.get("logon_summary") or [])
+            if str(s.get("type", "")).startswith("9-") and int(s.get("count") or 0) >= 2]
+    if sum9:
+        normal_users = set()
+        for s in (events.get("logon_summary") or []):
+            if str(s.get("type", "")).startswith(("2-", "10-")):
+                normal_users.update(s.get("users") or [])
+        pth_users = set()
+        for s in sum9:
+            pth_users.update(s.get("users") or [])
+        if not (pth_users & normal_users):  # 新凭据登录与常规交互登录用户无交集
+            add(finding("high", "异常新凭据登录(疑似Pass-the-Hash)", "T1550.002",
+                        description="检测到 %d 次type9新凭据登录, 且相关账户未出现正常交互登录" % (
+                            sum(s.get("count", 0) for s in sum9)),
+                        evidence=["用户: %s" % ", ".join(sorted(pth_users)[:8]),
+                                  "来源: %s" % ", ".join(sorted({ip for s in sum9 for ip in (s.get("ips") or [])}))],
+                        recommendation="排查 runas /netonly 与mimikatz使用痕迹; 重置相关账户口令并启用凭据保护。"))
+
+    # 14) Prefetch攻击工具痕迹 + 高危网络告警关联
+    attack_tools = re.compile(r"(psexesvc|mimikatz|procdump|nmap|nc\.exe|netcat|nltest|whoami|vssadmin|7z|rar|xmrig)", re.I)
+    pf_list = (system.get("prefetch") or
+               (system.get("security") or {}).get("prefetch") or [])
+    pf_hits = [str(x) for x in pf_list if attack_tools.search(str(x))]
+    if pf_hits:
+        net_high = [f["title"] for f in network_findings
+                    if f["severity"] in ("high", "critical")]
+        # 没有可靠的 Prefetch 执行时间时不宣称“时间窗重合”，只说明与网络告警并存。
+        suffix = ", 同期存在高危网络告警" if net_high else ""
+        sev = "high" if net_high else "medium"
+        add(finding(sev, "Prefetch发现攻击工具执行痕迹", "T1105",
+                    description="Prefetch中存在 %d 个攻击工具执行记录%s" % (
+                        len(pf_hits), suffix),
+                    evidence=pf_hits[:10] + ([("关联告警: " + net_high[0][:80])] if net_high else []),
+                    recommendation="确认工具用途; 若非授权渗透测试, 按APT事件处置, 保全Prefetch与内存证据。",
+                    intel={"process": pf_hits[:5]}))
 
     # 内置情报内联富化(纯内存查表, 与网络侧同一套; 研判期一次遍历)
     if config.get("intel.builtin_enrich", True):
@@ -669,8 +840,11 @@ def generate_response_script(findings, fmt="bat"):
             return (("sc stop %s" % q) + sep + ("sc config %s start= disabled" % q))
         if t == "del_ifeo":
             q = _bat_q(p.get("key"), r"^[\w\-\. ]{1,160}$")
+            if not q:
+                return None
+            # q 已带引号，这里只取其中原始进程名，避免路径中再嵌一层引号。
             return ("reg delete \"HKLM\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\"
-                    "Image File Execution Options\\%s\" /v Debugger /f" % q) if q else None
+                    "Image File Execution Options\\%s\" /v Debugger /f" % str(p.get("key")))
         if t == "del_user":
             q = _bat_q(p.get("name"), r"^[\w\-\.\$ ]{1,60}$")
             if not q:

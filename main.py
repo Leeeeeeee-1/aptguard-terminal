@@ -232,6 +232,7 @@ def main():
         return
 
     config = Config()
+    incident_mode = bool(args.incident)
 
     if args.rapid:
         # 应急快扫: 事件条数与采集项减半, 跳过慢项; 内置情报富化仍开(纯内存)
@@ -297,6 +298,7 @@ def main():
     dns = DnsTracker()
     engine = CaptureEngine(table, dns)
     state = AppState(config, table, dns, engine)
+    state.incident_mode = incident_mode
 
     # -------------------------------------------------- 各运行模式
     if args.collect_only:

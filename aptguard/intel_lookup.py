@@ -34,9 +34,12 @@ class _NoRedirect(HTTPRedirectHandler):
 _OPENER = urllib.request.build_opener(_NoRedirect())
 
 
-def is_sensitive(value):
-    """私网/回环/保留IP或内网域名 -> 不应外发。"""
+def is_sensitive(value, ioc_type=None):
+    """私网/回环/保留IP或内网域名 -> 不应外发；哈希/进程名不按主机名规则判断。"""
     v = str(value or "").strip().lower().rstrip(".")  # 去掉DNS尾点, 防service.local.绕过
+    kind = str(ioc_type or "")
+    if kind in ("file_hashes", "process_names") or re.fullmatch(r"[a-f0-9]{32}|[a-f0-9]{40}|[a-f0-9]{64}", v):
+        return False
     try:
         a = ipaddress.ip_address(v)
         if a.is_private or a.is_loopback or a.is_link_local or a.is_reserved or a.is_multicast:
@@ -82,6 +85,38 @@ def _http_json(url, headers=None, timeout=12):
     return json.loads(raw.decode("utf-8", "replace"))
 
 
+def _ip_geo_query(provider, ip):
+    """单个IP归属查询(供主查询与自动降级复用)。失败抛异常由调用方处理。"""
+    q = urllib.parse.quote(str(ip), safe="")
+    if provider == "ip-api":
+        url = ("http://ip-api.com/json/%s?fields=status,country,countryCode,"
+               "regionName,city,org,isp,as,query" % q)
+        d = _http_json(url, timeout=8)
+        if d.get("status") != "success":
+            raise ValueError(d.get("message", "ip-api failed"))
+        return {"country": d.get("country"), "country_code": d.get("countryCode"),
+                "region": d.get("regionName"), "city": d.get("city"),
+                "isp": d.get("isp"), "org": d.get("org"), "asn": d.get("as"),
+                "source": "ip-api.com (免认证)",
+                "note": "国家归属来自公开IP库, 仅供参考; 境外≠恶意"}
+    if provider == "ipinfo":
+        d = _http_json("https://ipinfo.io/%s/json" % q, timeout=8)
+        return {"country": d.get("country"), "region": d.get("region"),
+                "city": d.get("city"), "org": d.get("org"),
+                "hostname": d.get("hostname"), "source": "ipinfo.io (免认证)",
+                "note": "境外≠恶意, 请结合业务核实"}
+    if provider == "ipwho":
+        d = _http_json("https://ipwho.is/%s" % q, timeout=8)
+        if not d.get("success"):
+            raise ValueError("ipwho failed")
+        return {"country": d.get("country"), "country_code": d.get("country_code"),
+                "region": d.get("region"), "city": d.get("city"),
+                "org": (d.get("connection") or {}).get("org"),
+                "asn": (d.get("connection") or {}).get("asn"),
+                "source": "ipwho.is (免认证)", "note": "境外≠恶意"}
+    return None
+
+
 def lookup(ioc_type, value, config):
     """查询单个IOC。返回 {queried, blocked, cached, source, data, urls}:
       queried: 是否真实发起外部请求
@@ -95,12 +130,15 @@ def lookup(ioc_type, value, config):
               "data": None, "error": ""}
     if not val:
         return result
-    if is_sensitive(val):
+    if is_sensitive(val, ioc_type):
         result["blocked"] = True
         result["error"] = "内网/私网IOC已拦截, 不外发(隐私策略)"
         return result
 
     cfg = config.get("intel", {}) or {}
+    if ioc_type not in ("ips", "domains", "file_hashes", "process_names"):
+        result["error"] = "不支持的IOC类型: %s" % ioc_type
+        return result
     if not cfg.get("online_lookup", False):
         result["error"] = "在线查询未开启(配置 intel.online_lookup=true 后可用)"
         return result
@@ -116,8 +154,73 @@ def lookup(ioc_type, value, config):
 
     # 环境变量优先, 避免密钥写入受版本控制的config.json
     api_key = str(os.environ.get("APTGUARD_INTEL_API_KEY") or cfg.get("api_key") or "")
+
+    # === 免认证 provider(无需key, 实测可用) ===
+    if provider in ("ip-api", "ipinfo", "otx_free", "shodan_free"):
+        try:
+            if ioc_type != "ips" and provider in ("ip-api", "ipinfo", "shodan_free"):
+                result["error"] = "%s 仅支持IP查询" % provider
+                return result
+            if provider in ("ip-api", "ipinfo"):
+                result["data"] = _ip_geo_query(provider, val)
+            elif provider == "otx_free":
+                # OTX端点: IP用IPv4(大写), 域名用domain(小写)
+                t = {"ips": "IPv4", "domains": "domain"}.get(ioc_type)
+                if not t:
+                    result["error"] = "OTX免费查询仅支持IP/域名"
+                    return result
+                url = "https://otx.alienvault.com/api/v1/indicators/%s/%s/general" % (
+                    urllib.parse.quote(t, safe=""), urllib.parse.quote(val, safe=""))
+                d = _http_json(url, timeout=10)
+                pulses = ((d.get("base_indicator") or {}).get("pulse_info") or {}).get("pulses") or []
+                result["data"] = {
+                    "pulse_count": len(pulses),
+                    "tags": sorted({x for p in pulses for x in (p.get("tags") or [])})[:15],
+                    "families": sorted({p.get("name", "") for p in pulses})[:10],
+                    "country": d.get("country_name") or d.get("country_code"),
+                    "source": "AlienVault OTX (免认证)",
+                    "note": "pulses为公开情报命中数; 0不代表安全",
+                }
+            elif provider == "shodan_free":
+                d = _http_json("https://api.shodan.io/shodan/host/%s" % urllib.parse.quote(val, safe=""),
+                               timeout=10)
+                result["data"] = {
+                    "country": d.get("country_name") or d.get("country_code"),
+                    "isp": d.get("isp"), "org": d.get("org"),
+                    "ports": (d.get("ports") or [])[:20],
+                    "hostnames": (d.get("hostnames") or [])[:10],
+                    "source": "Shodan (基础查询免认证)",
+                    "note": "端口/服务暴露情况, 与恶意无关",
+                }
+            result["queried"] = True
+            _cache_put(key, result["data"])
+        except Exception as e:
+            # IP归属类provider自动降级: 主源失败依次尝试备用源(均为免认证)
+            if provider in ("ip-api", "ipinfo") and ioc_type == "ips":
+                tried = [provider]
+                for backup in ("ipinfo", "ip-api", "ipwho"):
+                    if backup in tried:
+                        continue
+                    tried.append(backup)
+                    try:
+                        data = _ip_geo_query(backup, val)
+                        if data:
+                            data["source"] += " (自动降级: %s)" % "→".join(tried)
+                            result["data"] = data
+                            result["queried"] = True
+                            result["error"] = ""
+                            _cache_put(key, data)
+                            break
+                    except Exception:
+                        continue
+                if not result.get("data"):
+                    result["error"] = "全部IP归属源失败(不影响本地研判): %s" % e
+            else:
+                result["error"] = "查询失败(不影响本地研判): %s" % e
+        return result
+
     if not api_key:
-        result["error"] = "未配置 intel.api_key, 仅提供跳转链接"
+        result["error"] = "未配置 intel.api_key, 仅跳转链接(免认证provider: ip-api/ipinfo/otx_free/shodan_free)"
         return result
     try:
         if provider == "vt":
@@ -138,7 +241,7 @@ def lookup(ioc_type, value, config):
                 "tags": [str(x)[:64] for x in (attrs.get("tags") or [])[:20]],
             }
         elif provider == "otx":
-            t = {"ips": "IPv4", "domains": "Domain", "file_hashes": "FileHash"}.get(ioc_type, "")
+            t = {"ips": "IPv4", "domains": "domain", "file_hashes": "FileHash"}.get(ioc_type, "")
             url = "https://otx.alienvault.com/api/v1/indicators/%s/%s/general" % (
                 urllib.parse.quote(t, safe=""), urllib.parse.quote(val, safe=""))
             d = _http_json(url, {"X-OTX-API-KEY": api_key})

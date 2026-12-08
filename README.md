@@ -4,6 +4,28 @@
 
 > 仅用于授权范围内的安全检测与应急响应，请勿用于非法用途。
 
+## 开源许可与使用声明
+
+- 许可证：**MIT**，见 [LICENSE](LICENSE)。
+- 仅限**自有或已获书面授权**的终端使用；不得用于未授权入侵、横向探测或数据窃取。
+- 工具会读取主机进程、注册表与事件日志，并可执行删除、隔离、封禁等操作；请先在小范围验证，处置前确认目标不是业务功能。
+- 报告与审计文件可能含主机名、账号、IP、文件路径等敏感信息，对外分享前请脱敏。
+- 第三方组件与数据来源见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+
+## 已知限制
+
+- 本机内核级 Rootkit、PPL 受保护进程、受控文件夹访问等场景，常规 API 会失败；工具会如实报告失败，不伪造成功。
+- “境外 IP”“高风险 TLD”“固定周期通信”等均为风险信号，不等于恶意结论，需结合业务判断。
+- 实时抓包依赖 Npcap 且需管理员权限；系统取证在非管理员下会缺失 Security 日志等数据。
+- 国内外 IP 归属数据仅覆盖 IPv4，IPv6 显示为“未知”，不做国家判断。
+- Windows 7 需 Python 3.8 与对应版本 PyInstaller，打包与运行需在 Windows 实机验证。
+
+## 贡献
+
+1. Fork 后新建分支；2. 保证 `python -m unittest discover -s tests` 全绿；3. 新增检测规则请附最小复现用例；4. PR 中说明变更动机、影响面与验证方式。
+- 提交前请勿包含 `config.json`、`iocs.json`、`data/`、`captures/` 或任何真实主机数据。
+- 安全问题请勿公开提交 Issue，请通过仓库 Security 页面私下报告。
+
 ---
 
 ## 功能总览
@@ -228,6 +250,22 @@ aptguard/
 - **现场 IOC 快速沉淀**：`--add-ioc` 或页面编辑写入本地 `iocs.json`，可带 `family/confidence/tags/source`；研判时自动富化并保留证据链，不需改代码、不需重启服务。
 - **家族归属是“疑似”而非定论**：多信号加权（情报标注 > 特征词 > 专属 TTP > 端口），通用 TTP 降噪；告警里能看到命中的具体来源与置信度。
 - **重型功能按需**：在线查询（默认关，应急模式强制关）、feed 导入、攻击链关联都是单独入口/页签，不进抓包→研判主路径。
+
+#### 免认证在线核实（可选，显式触发）
+
+无本地 IOC 库时，可在告警/会话/拓扑的 IP 旁点"🌐核实归属"，**仅把该 IP** 发给公共库确认国家/ISP：
+
+| Provider | 认证 | 返回 | 说明 |
+|---|---|---|---|
+| `ip-api` | 免 | 国家/ISP/ASN/城市 | 45 次/分钟；**HTTP 明文**，只发 IP 本身 |
+| `ipinfo` | 免 | 国家/ASN/主机名 | 5 万次/月免费 |
+| `otx_free` | 免 | 公开情报 pulses/标签 | AlienVault OTX，偶发限流 |
+| `shodan_free` | 免 | 端口/服务/ISP | 基础查询免 key |
+
+- 私网/回环/内网域名一律拦截不外发；结果本地缓存 24h；请求需 CSRF token；应急模式 `--incident` 强制关闭
+- 想切换默认 provider：配置 `intel.online_lookup=true` + `intel.provider=ip-api`（其余免认证 provider 同理）
+- **境外归属 ≠ 恶意**：只作为人工核实的线索，工具不会因"境外"单独告警；有 key 时仍可用 VirusTotal/OTX 官方 API
+- 实测需认证的：VirusTotal v3、AbuseIPDB、MalwareBazaar/URLhaus/ThreatFox（现需授权）；微步/360 无免费公开 API
 - **快扫描**：
   - 抓包热路径无锁回调、增量统计、Top-N 堆选择；研判结果 8s 缓存。
   - 系统取证四路并行；`--rapid` 跳过 wmic、PowerShell 脚本块、Sysmon、Prefetch、防火墙查询等慢项，缩短 reg 递归超时，**检测规则全开**。
@@ -243,7 +281,27 @@ python -m unittest discover -s tests -v
 
 81 例回归测试，覆盖：扩展检测规则（凭据转储/注入/防御规避/勒索/WebShell等）、溯源依据展示（界面与报告）、处置降级禁用、处置参数校验与路径穿越/内置账户SID防护、脚本注入防护、检测模型与误报/漏报修复、规则去重、家族评分与抗污染、IOC 元信息/过期/数量上限/索引、feed 解析与 demo 隔离、情报隐私与 POST+CSRF、内置/本地情报富化、攻击链、并行采集与快扫、流量/DNS 样本预算、应急报告导出、安全响应头、非回环访问 token、原子写与审计限长、Windows 文本/脚本编码（GBK/UTF-8/UTF-16 BOM、CRLF）、报告 JS 转义、配置 BOM/GBK 容错、DNS 查询/响应分离、冻结包内模板回退与安装包/忽略规则保护。不依赖 Windows/Npcap，在任意平台可跑。
 
-## 七、常见问题
+## 七、顽固项处置与提权（快速检测、有效处置）
+
+设计目标是**检测要快、处置要有效**，处置按钮按以下链自动升级（全程审计）：
+
+1. **管理员权限**直接删除/隔离
+2. **SYSTEM 提权**：管理员失败时创建临时 Windows 服务（`sc create ... obj=LocalSystem`）以 SYSTEM 权限重试，执行后自动删服务。Win7-11 通用，不依赖 PsExec
+3. **夺取所有权**：TrustedInstaller/SYSTEM 拥有的键/文件，管理员和 SYSTEM 都无权删——自动改 owner 为 Administrators 并授完全控制后再删
+4. **降级禁用**：以上都失败则让恶意项失效但保留证据（注册表值置空、IFEO 置空、任务禁用、服务停用、启动文件改名、WMI 解绑、账户禁用）
+5. 确认弹窗可勾选"直接以 SYSTEM 权限执行"跳过前两层
+
+> 安全约束：只有动作+参数均通过白名单才允许进入 SYSTEM 上下文（防提权放大命令注入）。PPL 受保护进程/内核 rootkit 仍超出常规 API 能力，工具会如实报告失败，需断网后用专杀工具/安全模式离线处置。
+
+### 检测能力增强（本轮）
+
+- **DGA 检测修复**：NXDOMAIN 现在从 DNS **响应**报文计数（此前误计在查询分支导致该类检测全链路失效）
+- **快扫不漏 PS 脚本块**：`--rapid` 仍采集 4104（仅降条数至 30）
+- **进程实时命令行纳入研判**：不依赖默认关闭的 4688 审核，凭据转储/进程注入/防御规避/内网发现/勒索/WebShell 检测在默认 Windows 上即可生效
+- 防御规避补充 `Set-NetFirewallProfile`、`Set-MpPreference`、`wevtutil cl`、`sc config ... disabled` 等正则
+- 仿冒检测覆盖"精确系统名位于非常规目录"；新账户入管理员组增加 1 小时时间窗；高价值横向端口 3 台即报
+
+## 八、常见问题
 
 | 现象 | 处理 |
 |---|---|
@@ -255,12 +313,12 @@ python -m unittest discover -s tests -v
 | 右键/双击脚本闪退 | 先运行 `诊断启动.bat`，把桌面 `APTGuard-诊断.log` 发出来；常见原因是 Python 未安装/未加 PATH、UAC 取消或杀毒拦截 |
 | 杀毒软件告警 | 工具调用 reg/wevtutil/netsh 属取证常规操作，加入信任目录即可 |
 
-## 八、说明
+## 九、说明
 
 - 本工具为**主机侧**分析：拓扑中的"本机"即部署终端；多终端场景可分别部署，统一在 SOC 侧汇总报告。
 - 默认与应急模式所有分析在本地完成，不上传任何数据；仅高级用户显式开启在线查询时才发送指定公网 IOC。集中上报可手动归档 `data/` 与报告到内网平台。
 
-## 九、打包为 Windows 可执行程序
+## 十、打包为 Windows 可执行程序
 
 当前仓库是源码，需**在 Windows 机器上**打包（PyInstaller 不支持 macOS 交叉编译）。项目内已附一键脚本：
 
@@ -281,7 +339,7 @@ build.bat
 - 安装包升级时 `config.json` / `iocs.json` 使用 `onlyifdoesntexist`，**不会覆盖用户已有配置与 IOC**；卸载只清临时文件，**保留 `data/` 与 `captures/` 中的审计与取证证据**。
 - Win7 请用 Python 3.8.10 + PyInstaller 5.x；Python 3.11+ 构建机自动使用 PyInstaller 6.x（脚本按版本选择）。
 
-## 十、安全默认值
+## 十一、安全默认值
 
 - Web 默认只监听 `127.0.0.1`；非回环监听会生成访问 token，必须用带 token 的 URL 换取 HttpOnly cookie 后才能访问 API。
 - 所有写接口要求 CSRF token；在线查询额外要求 POST，且应急模式强制关闭。

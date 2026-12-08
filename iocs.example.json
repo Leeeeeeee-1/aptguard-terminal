@@ -3,5 +3,5 @@
   "domains": [],
   "process_names": [],
   "file_hashes": [],
-  "note": "威胁情报IOC: ips/domains/process_names/file_hashes"
+  "note": "威胁情报IOC: ips/domains/process_names/file_hashes。留空也可用: 内置高置信度IOC(>=80分)已自动参与匹配。此处填入的是现场发现/自有情报, 支持family/confidence/tags元信息。"
 }

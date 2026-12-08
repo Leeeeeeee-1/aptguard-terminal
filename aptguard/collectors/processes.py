@@ -5,12 +5,16 @@ import os
 
 from ..util import IS_WINDOWS, run_cmd, decode_smart, looks_mimic, path_is_suspicious
 
-PS_PROC_CMD = ("Get-CimInstance Win32_Process 2>$null | "
-               "Select-Object ProcessId,Name,ExecutablePath,CommandLine | "
-               "ConvertTo-Json -Compress; "
-               "if (-not $?) { Get-WmiObject Win32_Process | "
-               "Select-Object ProcessId,Name,ExecutablePath,CommandLine | "
-               "ConvertTo-Json -Compress }")
+# PS2.0兼容(Win7): 不用Get-CimInstance/ConvertTo-Json(PS3.0+才有)。
+# 每条记录用长度前缀+Base64传输，控制字符无法伪造下一条记录或破坏分隔。
+PS_PROC_CMD = (
+    "$procs = Get-WmiObject Win32_Process; "
+    "foreach($p in $procs){ "
+    "$n=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$p.Name)); "
+    "$c=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$p.CommandLine)); "
+    "$e=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes([string]$p.ExecutablePath)); "
+    "Write-Output ('{0}|{1}|{2}|{3}' -f $p.ProcessId,$n,$e,$c) "
+    "}")
 
 
 def get_processes_connections(rapid=False):
@@ -83,7 +87,22 @@ def _proc_details(rapid=False):
                     pass
     rc, out = run_cmd(["powershell", "-NoProfile", "-NonInteractive", "-Command",
                        PS_PROC_CMD], timeout=30 if rapid else 60)
-    if rc == 0 and out.strip().startswith(("{", "[")):
+    if rc == 0 and out.strip():
+        import base64
+        for line in out.splitlines():
+            parts = line.strip().split("|", 3)
+            if len(parts) != 4 or not parts[0].isdigit():
+                continue
+            try:
+                rows.append({"ProcessId": parts[0],
+                             "Name": base64.b64decode(parts[1], validate=True).decode("utf-8", "replace").strip(),
+                             "ExecutablePath": base64.b64decode(parts[2], validate=True).decode("utf-8", "replace").strip(),
+                             "CommandLine": base64.b64decode(parts[3], validate=True).decode("utf-8", "replace").strip()})
+            except (ValueError, UnicodeError):
+                continue
+        if rows:
+            return rows
+        # 兼容旧格式(JSON): 若将来切回 ConvertTo-Json 路径仍能解析
         try:
             data = json.loads(out)
             if isinstance(data, dict):

@@ -27,6 +27,9 @@ wheels/
 Thumbs.db
 desktop.ini
 *.swp
+.pytest_cache/
+.idea/
+.vscode/
 
 # 构建产物 / 客户流量(禁止入库)
 dist/
